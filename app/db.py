@@ -1,0 +1,445 @@
+"""SQLite 数据层（v0.2）。
+
+设计要点（见 openspec/changes/ai-short-drama-v02/design.md）：
+- 只用标准库 sqlite3，单文件零配置；路径走环境变量 DRAMA_DB_PATH，
+  默认 ./data/drama.db。
+- 六张业务表：projects / episodes / characters / shots / jobs / cost_ledger，
+  另加 character_versions 记录角色卡每次变更的快照（变更留痕）。
+- 所有写操作走短事务；读操作返回 dict，方便 FastAPI 直接序列化。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator, Optional
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '短剧',
+    genre TEXT NOT NULL DEFAULT '都市逆袭',
+    episodes INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS episodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    episode INTEGER NOT NULL,
+    hook TEXT NOT NULL DEFAULT '',
+    conflict TEXT NOT NULL DEFAULT '',
+    twist TEXT NOT NULL DEFAULT '',
+    ending_hook TEXT NOT NULL DEFAULT '',
+    scenes TEXT NOT NULL DEFAULT '[]',
+    engine TEXT NOT NULL DEFAULT 'rule',
+    ai_generated INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS characters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    name TEXT NOT NULL,
+    appearance TEXT NOT NULL DEFAULT '',
+    costume TEXT NOT NULL DEFAULT '',
+    voice TEXT NOT NULL DEFAULT '',
+    reference_image TEXT NOT NULL DEFAULT '',
+    seed INTEGER,
+    locked INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS character_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL REFERENCES characters(id),
+    version INTEGER NOT NULL,
+    snapshot TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    episode INTEGER NOT NULL DEFAULT 1,
+    shot INTEGER NOT NULL,
+    scene INTEGER NOT NULL DEFAULT 1,
+    location TEXT NOT NULL DEFAULT '',
+    scale TEXT NOT NULL DEFAULT '中景',
+    camera TEXT NOT NULL DEFAULT '固定',
+    action TEXT NOT NULL DEFAULT '',
+    dialogue TEXT NOT NULL DEFAULT '',
+    duration_sec REAL NOT NULL DEFAULT 5,
+    prompt TEXT NOT NULL DEFAULT '',
+    head_frame_ref TEXT,
+    tail_frame_ref TEXT,
+    resolution TEXT NOT NULL DEFAULT '720x1280',
+    violations TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER REFERENCES projects(id),
+    shot_id INTEGER REFERENCES shots(id),
+    type TEXT NOT NULL DEFAULT 'video',
+    tier TEXT NOT NULL DEFAULT 'draft_480p',
+    provider TEXT NOT NULL DEFAULT 'none',
+    status TEXT NOT NULL DEFAULT 'prompt_only',
+    approval TEXT NOT NULL DEFAULT 'not_required',
+    prompt TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cost_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    shot_id INTEGER REFERENCES shots(id),
+    model TEXT NOT NULL DEFAULT 'video-default',
+    tier TEXT NOT NULL,
+    resolution TEXT NOT NULL,
+    duration_sec REAL NOT NULL DEFAULT 0,
+    estimated_credits REAL NOT NULL DEFAULT 0,
+    actual_credits REAL,
+    currency TEXT NOT NULL DEFAULT 'credits',
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def db_path() -> str:
+    return os.getenv("DRAMA_DB_PATH", "./data/drama.db")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def connect() -> Iterator[sqlite3.Connection]:
+    path = db_path()
+    if path != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with connect() as conn:
+        conn.executescript(SCHEMA)
+
+
+def _row(row: Optional[sqlite3.Row]) -> Optional[dict]:
+    return dict(row) if row is not None else None
+
+
+# ---------- projects ----------
+
+def create_project(data: dict) -> dict:
+    now = _now()
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (title, kind, genre, episodes, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, 'draft', ?, ?)",
+            (data["title"], data.get("kind", "短剧"), data.get("genre", "都市逆袭"),
+             int(data.get("episodes", 1)), now, now),
+        )
+        return _row(conn.execute("SELECT * FROM projects WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def list_projects() -> list[dict]:
+    with connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM projects ORDER BY id").fetchall()]
+
+
+def get_project(project_id: int) -> Optional[dict]:
+    with connect() as conn:
+        return _row(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+
+
+# ---------- episodes ----------
+
+def save_episodes(project_id: int, episodes: list[dict], engine: str) -> list[dict]:
+    now = _now()
+    saved = []
+    with connect() as conn:
+        for ep in episodes:
+            cur = conn.execute(
+                "INSERT INTO episodes (project_id, episode, hook, conflict, twist, ending_hook,"
+                " scenes, engine, ai_generated, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                (project_id, ep["episode"], ep.get("hook", ""), ep.get("conflict", ""),
+                 ep.get("twist", ""), ep.get("ending_hook", ""),
+                 json.dumps(ep.get("scenes", []), ensure_ascii=False), engine, now),
+            )
+            row = _row(conn.execute("SELECT * FROM episodes WHERE id = ?", (cur.lastrowid,)).fetchone())
+            row["scenes"] = json.loads(row["scenes"])
+            row["ai_generated"] = bool(row["ai_generated"])
+            saved.append(row)
+    return saved
+
+
+def list_episodes(project_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM episodes WHERE project_id = ? ORDER BY episode", (project_id,)
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["scenes"] = json.loads(d["scenes"])
+        d["ai_generated"] = bool(d["ai_generated"])
+        out.append(d)
+    return out
+
+
+# ---------- characters ----------
+
+_CHAR_FIELDS = ("name", "appearance", "costume", "voice", "reference_image", "seed")
+
+
+def _char_out(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["locked"] = bool(d["locked"])
+    return d
+
+
+def create_character(data: dict) -> dict:
+    now = _now()
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO characters (project_id, name, appearance, costume, voice,"
+            " reference_image, seed, locked, version, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
+            (data["project_id"], data["name"], data.get("appearance", ""),
+             data.get("costume", ""), data.get("voice", ""),
+             data.get("reference_image", ""), data.get("seed"), now, now),
+        )
+        row = conn.execute("SELECT * FROM characters WHERE id = ?", (cur.lastrowid,)).fetchone()
+        conn.execute(
+            "INSERT INTO character_versions (character_id, version, snapshot, created_at)"
+            " VALUES (?, 1, ?, ?)",
+            (cur.lastrowid, json.dumps(_char_out(row), ensure_ascii=False), now),
+        )
+        return _char_out(row)
+
+
+def list_characters(project_id: Optional[int] = None) -> list[dict]:
+    with connect() as conn:
+        if project_id is None:
+            rows = conn.execute("SELECT * FROM characters ORDER BY id").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM characters WHERE project_id = ? ORDER BY id", (project_id,)
+            ).fetchall()
+    return [_char_out(r) for r in rows]
+
+
+def get_character(character_id: int) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM characters WHERE id = ?", (character_id,)).fetchone()
+    return _char_out(row) if row else None
+
+
+def update_character(character_id: int, data: dict) -> Optional[dict]:
+    """更新角色卡并写入版本快照；调用方负责锁定检查。"""
+    now = _now()
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM characters WHERE id = ?", (character_id,)).fetchone()
+        if row is None:
+            return None
+        current = dict(row)
+        for f in _CHAR_FIELDS:
+            if f in data and data[f] is not None:
+                current[f] = data[f]
+        new_version = current["version"] + 1
+        conn.execute(
+            "UPDATE characters SET name=?, appearance=?, costume=?, voice=?,"
+            " reference_image=?, seed=?, version=?, updated_at=? WHERE id=?",
+            (current["name"], current["appearance"], current["costume"], current["voice"],
+             current["reference_image"], current["seed"], new_version, now, character_id),
+        )
+        updated = conn.execute("SELECT * FROM characters WHERE id = ?", (character_id,)).fetchone()
+        conn.execute(
+            "INSERT INTO character_versions (character_id, version, snapshot, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (character_id, new_version, json.dumps(_char_out(updated), ensure_ascii=False), now),
+        )
+        return _char_out(updated)
+
+
+def set_character_locked(character_id: int, locked: bool) -> Optional[dict]:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE characters SET locked = ?, updated_at = ? WHERE id = ?",
+            (1 if locked else 0, _now(), character_id),
+        )
+        row = conn.execute("SELECT * FROM characters WHERE id = ?", (character_id,)).fetchone()
+    return _char_out(row) if row else None
+
+
+def delete_character(character_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM characters WHERE id = ?", (character_id,))
+        return cur.rowcount > 0
+
+
+def list_character_versions(character_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM character_versions WHERE character_id = ? ORDER BY version",
+            (character_id,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["snapshot"] = json.loads(d["snapshot"])
+        out.append(d)
+    return out
+
+
+# ---------- shots ----------
+
+def save_shots(project_id: int, shots: list[dict]) -> list[dict]:
+    now = _now()
+    saved = []
+    with connect() as conn:
+        for s in shots:
+            cur = conn.execute(
+                "INSERT INTO shots (project_id, episode, shot, scene, location, scale, camera,"
+                " action, dialogue, duration_sec, prompt, head_frame_ref, tail_frame_ref,"
+                " resolution, violations, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (project_id, s.get("episode", 1), s["shot"], s.get("scene", 1),
+                 s.get("location", ""), s.get("scale", "中景"), s.get("camera", "固定"),
+                 s.get("action", ""), s.get("dialogue", ""), s.get("duration_sec", 5),
+                 s.get("prompt", ""), s.get("head_frame_ref"), s.get("tail_frame_ref"),
+                 s.get("resolution", "720x1280"),
+                 json.dumps(s.get("violations", []), ensure_ascii=False), now),
+            )
+            row = _row(conn.execute("SELECT * FROM shots WHERE id = ?", (cur.lastrowid,)).fetchone())
+            row["violations"] = json.loads(row["violations"])
+            saved.append(row)
+    return saved
+
+
+def list_shots(project_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shots WHERE project_id = ? ORDER BY shot", (project_id,)
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["violations"] = json.loads(d["violations"])
+        out.append(d)
+    return out
+
+
+def get_shot(shot_id: int) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["violations"] = json.loads(d["violations"])
+    return d
+
+
+def update_shot(shot_id: int, data: dict, violations: list[str]) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+        if row is None:
+            return None
+        current = dict(row)
+        for f in ("duration_sec", "camera", "dialogue", "prompt", "action", "scale"):
+            if f in data and data[f] is not None:
+                current[f] = data[f]
+        conn.execute(
+            "UPDATE shots SET duration_sec=?, camera=?, dialogue=?, prompt=?, action=?,"
+            " scale=?, violations=? WHERE id=?",
+            (current["duration_sec"], current["camera"], current["dialogue"],
+             current["prompt"], current["action"], current["scale"],
+             json.dumps(violations, ensure_ascii=False), shot_id),
+        )
+        updated = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+    d = dict(updated)
+    d["violations"] = json.loads(d["violations"])
+    return d
+
+
+# ---------- jobs ----------
+
+def create_job(data: dict) -> dict:
+    now = _now()
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO jobs (project_id, shot_id, type, tier, provider, status, approval,"
+            " prompt, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (data.get("project_id"), data.get("shot_id"), data.get("type", "video"),
+             data.get("tier", "draft_480p"), data["provider"], data["status"],
+             data["approval"], data.get("prompt", ""), data.get("note", ""), now, now),
+        )
+        return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def list_jobs(project_id: Optional[int] = None) -> list[dict]:
+    with connect() as conn:
+        if project_id is None:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE project_id = ? ORDER BY id", (project_id,)
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_job(job_id: int) -> Optional[dict]:
+    with connect() as conn:
+        return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
+
+
+def update_job(job_id: int, status: str, approval: str) -> Optional[dict]:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET status = ?, approval = ?, updated_at = ? WHERE id = ?",
+            (status, approval, _now(), job_id),
+        )
+        return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
+
+
+# ---------- cost ledger ----------
+
+def add_cost_entries(project_id: int, entries: list[dict]) -> list[dict]:
+    now = _now()
+    saved = []
+    with connect() as conn:
+        for e in entries:
+            cur = conn.execute(
+                "INSERT INTO cost_ledger (project_id, shot_id, model, tier, resolution,"
+                " duration_sec, estimated_credits, actual_credits, currency, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'credits', ?)",
+                (project_id, e.get("shot_id"), e.get("model", "video-default"), e["tier"],
+                 e["resolution"], e.get("duration_sec", 0), e["estimated_credits"], now),
+            )
+            saved.append(_row(conn.execute(
+                "SELECT * FROM cost_ledger WHERE id = ?", (cur.lastrowid,)).fetchone()))
+    return saved
+
+
+def list_costs(project_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cost_ledger WHERE project_id = ? ORDER BY id", (project_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
