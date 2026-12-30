@@ -90,10 +90,22 @@ class JobIn(BaseModel):
     type: str = "video"
     tier: str = "draft_480p"
     prompt: str = ""
+    # 显式指定 provider（如 muse 走 Muse 桥接）；不填则用环境变量 VIDEO_PROVIDER
+    provider: Optional[str] = None
 
 
 class ApproveIn(BaseModel):
     approved: bool
+
+
+class JobResultIn(BaseModel):
+    result_file: str
+    duration_sec: Optional[float] = None
+    note: str = ""
+
+
+class JobFailIn(BaseModel):
+    reason: str
 
 
 # ---------- 基础 ----------
@@ -105,6 +117,7 @@ def health():
         "version": VERSION,
         "engine": current_engine(),
         "video_provider": os.getenv("VIDEO_PROVIDER", "none"),
+        "muse_bridge": "protocol (docs/muse-bridge.md)",
         "db": "sqlite",
         "resolution": "720x1280",
     }
@@ -271,15 +284,41 @@ def update_shot(shot_id: int, data: ShotUpdate):
 
 @app.post("/api/jobs")
 def create_job(job: JobIn):
-    provider = os.getenv("VIDEO_PROVIDER", "none")
+    provider = job.provider or os.getenv("VIDEO_PROVIDER", "none")
     if provider == "none":
         status, approval, note = "prompt_only", "not_required", "未配置生成provider，仅产出提示词任务单"
+    elif provider == "muse":
+        # Muse 桥接：Muse 视频生成是智能体在对话里调用的工具，没有对外 API；
+        # 后端只出任务/审批/账本，实际生成由 Muse 智能体领取后执行回填（docs/muse-bridge.md）
+        status, approval, note = (
+            "awaiting_agent", "pending",
+            "Muse桥接任务：待审批，审批通过后由Claude智能体领取生成并回填结果")
     else:
         status, approval, note = "pending_approval", "pending", "付费生成待审批，批准前不会调用provider"
+    data = job.model_dump()
+    data.pop("provider", None)
     item = db.create_job({
-        **job.model_dump(), "provider": provider,
+        **data, "provider": provider,
         "status": status, "approval": approval, "note": note,
     })
+    if provider == "muse" and job.project_id is not None:
+        # Muse 生成没有对外单价：estimated 用本地费率预估，actual 留 null 并标注计费口径
+        duration = 0.0
+        if job.shot_id is not None:
+            shot = db.get_shot(job.shot_id)
+            if shot is not None:
+                duration = float(shot["duration_sec"])
+        tier = job.tier if job.tier in RATES else "draft_480p"
+        db.add_cost_entries(job.project_id, [{
+            "shot_id": job.shot_id,
+            "model": "muse-video",
+            "tier": tier,
+            "resolution": RATES[tier]["resolution"],
+            "duration_sec": duration,
+            "estimated_credits": round(duration * RATES[tier]["credits_per_sec"], 2),
+            "actual_credits": None,
+            "billing": "muse_internal_unpriced",
+        }])
     return item
 
 
@@ -289,17 +328,86 @@ def list_jobs(project_id: Optional[int] = None):
     return {"items": items, "total": len(items)}
 
 
+@app.get("/api/jobs/export")
+def export_jobs(provider: str = "muse", status: str = "approved"):
+    """导出待生成任务清单，供执行方（如 Muse 智能体）领取。默认只导 muse+已审批。"""
+    jobs = db.list_jobs_by(provider=provider, status=status)
+    items = []
+    for job in jobs:
+        shot = db.get_shot(job["shot_id"]) if job["shot_id"] is not None else None
+        characters = []
+        if job["project_id"] is not None:
+            characters = [
+                {"name": c["name"], "reference_image": c["reference_image"],
+                 "seed": c["seed"]}
+                for c in db.list_characters(job["project_id"]) if c["locked"]
+            ]
+        items.append({
+            "job_id": job["id"],
+            "shot_id": job["shot_id"],
+            "project_id": job["project_id"],
+            "provider": job["provider"],
+            "status": job["status"],
+            "tier": job["tier"],
+            "prompt": job["prompt"] or (shot["prompt"] if shot else ""),
+            "dialogue": shot["dialogue"] if shot else "",
+            "duration_sec": shot["duration_sec"] if shot else None,
+            "resolution": "720x1280",
+            "character_refs": characters,
+        })
+    return {"items": items, "total": len(items)}
+
+
 @app.post("/api/jobs/{job_id}/approve")
 def approve_job(job_id: int, body: ApproveIn):
     job = db.get_job(job_id)
     if job is None:
         raise HTTPException(404, "任务不存在")
-    if job["status"] != "pending_approval":
+    if job["status"] not in ("pending_approval", "awaiting_agent"):
         raise HTTPException(409, f"任务当前状态 {job['status']} 不可审批")
     if body.approved:
-        # v0.2 只做到审批状态流转；真实 provider 调用在 v0.3 接入后执行
+        # 审批只放行：muse 任务转 approved 等待智能体领取；其他 provider 的真实调用在 v0.3
         return db.update_job(job_id, "approved", "approved")
     return db.update_job(job_id, "rejected", "rejected")
+
+
+@app.post("/api/jobs/{job_id}/result")
+def submit_job_result(job_id: int, body: JobResultIn):
+    """Muse 桥接结果回填：置 completed，分镜挂 video_ref。"""
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "任务不存在")
+    if job["provider"] != "muse":
+        raise HTTPException(409, "结果回填只适用于 muse 桥接任务")
+    if job["status"] != "approved":
+        raise HTTPException(409, f"任务当前状态 {job['status']} 不可回填（须先审批通过）")
+    updated = db.complete_job(job_id, body.result_file, body.duration_sec, body.note)
+    if job["shot_id"] is not None:
+        db.set_shot_video_ref(job["shot_id"], body.result_file)
+    return updated
+
+
+@app.post("/api/jobs/{job_id}/fail")
+def submit_job_fail(job_id: int, body: JobFailIn):
+    """Muse 桥接失败回填：置 failed 并写明原因，可经 /retry 回到 approved 再导出。"""
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "任务不存在")
+    if job["provider"] != "muse":
+        raise HTTPException(409, "失败回填只适用于 muse 桥接任务")
+    if job["status"] not in ("approved", "awaiting_agent"):
+        raise HTTPException(409, f"任务当前状态 {job['status']} 不可回填失败")
+    return db.fail_job(job_id, body.reason)
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: int):
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "任务不存在")
+    if job["status"] != "failed":
+        raise HTTPException(409, f"任务当前状态 {job['status']} 不可重试（仅 failed 可重试）")
+    return db.retry_job(job_id)
 
 
 # ---------- 成本账本 ----------

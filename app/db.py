@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS shots (
     prompt TEXT NOT NULL DEFAULT '',
     head_frame_ref TEXT,
     tail_frame_ref TEXT,
+    video_ref TEXT,
     resolution TEXT NOT NULL DEFAULT '720x1280',
     violations TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
@@ -93,6 +94,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     approval TEXT NOT NULL DEFAULT 'not_required',
     prompt TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
+    result_file TEXT,
+    result_duration_sec REAL,
+    fail_reason TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -106,6 +110,7 @@ CREATE TABLE IF NOT EXISTS cost_ledger (
     duration_sec REAL NOT NULL DEFAULT 0,
     estimated_credits REAL NOT NULL DEFAULT 0,
     actual_credits REAL,
+    billing TEXT NOT NULL DEFAULT '',
     currency TEXT NOT NULL DEFAULT 'credits',
     created_at TEXT NOT NULL
 );
@@ -135,9 +140,22 @@ def connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+# 旧库（v0.2 首版）缺的新列，init 时按需补齐（CREATE TABLE IF NOT EXISTS 不会改旧表）
+_MIGRATIONS = {
+    "shots": {"video_ref": "TEXT"},
+    "jobs": {"result_file": "TEXT", "result_duration_sec": "REAL", "fail_reason": "TEXT"},
+    "cost_ledger": {"billing": "TEXT NOT NULL DEFAULT ''"},
+}
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        for table, columns in _MIGRATIONS.items():
+            existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for col, ddl in columns.items():
+                if col not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
 
 def _row(row: Optional[sqlite3.Row]) -> Optional[dict]:
@@ -418,6 +436,70 @@ def update_job(job_id: int, status: str, approval: str) -> Optional[dict]:
         return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
 
 
+def list_jobs_by(provider: Optional[str] = None, status: Optional[str] = None) -> list[dict]:
+    """按 provider / status 过滤任务（Muse 桥接导出清单用）。"""
+    sql = "SELECT * FROM jobs"
+    clauses, params = [], []
+    if provider is not None:
+        clauses.append("provider = ?")
+        params.append(provider)
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY id"
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def complete_job(job_id: int, result_file: str, duration_sec: Optional[float],
+                 note: str) -> Optional[dict]:
+    """Muse 桥接结果回填：任务置 completed 并存结果文件/时长。"""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET status = 'completed', result_file = ?,"
+            " result_duration_sec = ?, note = ?, fail_reason = NULL, updated_at = ?"
+            " WHERE id = ?",
+            (result_file, duration_sec, note, _now(), job_id),
+        )
+        return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
+
+
+def fail_job(job_id: int, reason: str) -> Optional[dict]:
+    """Muse 桥接失败回填：任务置 failed 并写明原因（不静默失败，可重试）。"""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET status = 'failed', fail_reason = ?, note = ?, updated_at = ?"
+            " WHERE id = ?",
+            (reason, f"生成失败：{reason}", _now(), job_id),
+        )
+        return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
+
+
+def retry_job(job_id: int) -> Optional[dict]:
+    """失败任务回到 approved，可再次被导出领取；fail_reason 保留作历史。"""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET status = 'approved', note = '失败后重试，等待重新生成',"
+            " updated_at = ? WHERE id = ?",
+            (_now(), job_id),
+        )
+        return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
+
+
+def set_shot_video_ref(shot_id: int, video_ref: str) -> Optional[dict]:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE shots SET video_ref = ? WHERE id = ?", (video_ref, shot_id))
+        row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["violations"] = json.loads(d["violations"])
+    return d
+
+
 # ---------- cost ledger ----------
 
 def add_cost_entries(project_id: int, entries: list[dict]) -> list[dict]:
@@ -427,10 +509,11 @@ def add_cost_entries(project_id: int, entries: list[dict]) -> list[dict]:
         for e in entries:
             cur = conn.execute(
                 "INSERT INTO cost_ledger (project_id, shot_id, model, tier, resolution,"
-                " duration_sec, estimated_credits, actual_credits, currency, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'credits', ?)",
+                " duration_sec, estimated_credits, actual_credits, billing, currency, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'credits', ?)",
                 (project_id, e.get("shot_id"), e.get("model", "video-default"), e["tier"],
-                 e["resolution"], e.get("duration_sec", 0), e["estimated_credits"], now),
+                 e["resolution"], e.get("duration_sec", 0), e["estimated_credits"],
+                 e.get("actual_credits"), e.get("billing", ""), now),
             )
             saved.append(_row(conn.execute(
                 "SELECT * FROM cost_ledger WHERE id = ?", (cur.lastrowid,)).fetchone()))
