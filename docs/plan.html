@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>AI短剧工坊方案</title>
+<style>body{font-family:system-ui;background:#fff;color:#111;max-width:960px;margin:0 auto;padding:32px}h1{font-size:28px}.card{border:1px solid #e5e7eb;border-radius:12px;padding:16px;margin:12px 0}.flow{font-size:18px;font-weight:600}table{border-collapse:collapse;width:100%}td,th{border:1px solid #e5e7eb;padding:8px;text-align:left}</style></head>
+<body><h1>AI短剧 · 短视频 · 漫剧工坊 — 方案</h1>
+<p class="flow">选题 → 剧本 → 分镜 → 生图 → 生视频 → 配音 → 字幕 → 成片 → 发布</p>
+<div class="card"><h2>三条线共用一条流水线</h2><table>
+<tr><th>形态</th><th>规格</th><th>差异点</th></tr>
+<tr><td>AI短剧</td><td>竖屏9:16，1-3分钟/集，连载</td><td>钩子/反转/结尾钩子，角色一致性</td></tr>
+<tr><td>AI短视频</td><td>15-60秒，单条爆款</td><td>前3秒钩子，选题热点</td></tr>
+<tr><td>AI漫剧</td><td>条漫分镜+动态漫配音</td><td>画风锁定，旁白驱动</td></tr></table></div>
+<div class="card"><h2>架构（原栈）</h2><p>React+Vite+TS 前端 → FastAPI 后端 → PostgreSQL 业务库 + Milvus 角色/素材向量 + ffmpeg 剪辑（1280x720 重编码+faststart）。LLM/生图/生视频/TTS 全部 provider 可插拔，Key 走环境变量。</p></div>
+<div class="card"><h2>诚实边界</h2><p>无 Key 时 engine=rule 模板降级、video_provider=none 只出提示词任务单，不假装成片；付费生成逐条审批；生成内容标注 AI 生成。</p></div>
+<div class="card"><h2>版本计划</h2><p>v0.1 骨架 → v0.2 真实LLM+角色卡 → v0.3 生视频接入 → v0.4 配音字幕成片 → v0.5 漫剧模式 → v1.0 三线闭环+成本账本。</p></div>
+<div class="card"><h2>Vibe Coding</h2><p>OpenSpec 先行 validate --strict；AGENTS/CLAUDE/Cursor 规则；.agents/skills 精选；MCP；hooks；ruff+pytest+CI；Docker Compose 全栈。</p></div>
+</body></html>

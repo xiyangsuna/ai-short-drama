@@ -1,0 +1,1 @@
+{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"ruff format app tests 2>/dev/null || true"}]}]}}

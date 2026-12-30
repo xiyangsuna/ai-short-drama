@@ -1,0 +1,5 @@
+schema: spec-driven
+context: |
+  Language: zh
+  All artifacts must be written in zh. Keep headings and SHALL/MUST in English.
+skillsScope: project

@@ -1,0 +1,5 @@
+---
+description: AI短剧工坊规则
+alwaysApply: true
+---
+先读 AGENTS.md。OpenSpec 先行；原栈 React+FastAPI+PG+Milvus；无 Key 降级标注 engine/provider；密钥走环境变量；make check 验证。
