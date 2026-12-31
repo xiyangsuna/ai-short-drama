@@ -55,6 +55,115 @@ const box: React.CSSProperties = {
 const btn: React.CSSProperties = {padding: "6px 14px", cursor: "pointer"};
 const input: React.CSSProperties = {padding: 6, width: "100%"};
 
+// G15 定价模板：数值来自差距清单公开口径（ReelShort 免费5–15集/约60 coins/整剧$10–$19锚、
+// DramaBox 约50 coins/集、红果免费+广告单集价0），标注为参考值、可修改，非平台真实数据
+const PRICING_TEMPLATES: Record<string, {label: string; note: string; apply: (f: any) => any}> = {
+  reelshort: {label: "ReelShort", note: "免费约5–15集、约60 coins/集、整剧 $10–$19 锚（取中点，可改）",
+    apply: f => ({...f, free_episodes: 10, coin_price_per_episode: 60, whole_price: "14.5", currency: "USD"})},
+  dramabox: {label: "DramaBox", note: "约50 coins/集（其余参数无公开口径，保留当前输入，可改）",
+    apply: f => ({...f, coin_price_per_episode: 50, currency: "USD"})},
+  hongguo_free_ad: {label: "红果免费+广告", note: "单集价0，收入走广告假设 ad_revenue_per_view；免费集数自动设为总集数（全免费）",
+    apply: f => ({...f, free_episodes: f.episodes, coin_price_per_episode: 0, whole_price: "", currency: "CNY"})},
+};
+
+function PricingPanel() {
+  const [form, setForm] = useState<any>({
+    template_id: "reelshort", episodes: 80, free_episodes: 10, coin_price_per_episode: 60,
+    coins_per_currency_unit: 100, currency: "USD", whole_price: "14.5", viewers: 10000,
+    free_to_paid_conversion: 0.05, paying_user_arpu: "", ad_revenue_per_view: 0,
+    conservative_multiplier: 0.5, neutral_multiplier: 1.0, optimistic_multiplier: 1.5,
+  });
+  const [result, setResult] = useState<any>(null);
+  const [err, setErr] = useState("");
+  const set = (k: string, v: any) => setForm((f: any) => ({...f, [k]: v}));
+  const numFields: [string, string][] = [
+    ["episodes", "总集数 episodes"], ["free_episodes", "免费集数 free_episodes"],
+    ["coin_price_per_episode", "单集金币价 coin_price_per_episode"],
+    ["coins_per_currency_unit", "兑换比 coins_per_currency_unit（多少金币=1单位货币）"],
+    ["viewers", "观看人数基数 viewers"],
+    ["free_to_paid_conversion", "假设：免费→付费转化率（0–1）"],
+    ["ad_revenue_per_view", "假设：每观看人次广告收入 ad_revenue_per_view"],
+    ["conservative_multiplier", "假设：保守档倍数"], ["neutral_multiplier", "假设：中性档倍数"],
+    ["optimistic_multiplier", "假设：乐观档倍数"],
+  ];
+  async function run() {
+    setErr("");
+    try {
+      const data = await api("/api/pricing/simulate", {method: "POST", body: JSON.stringify({
+        episodes: Number(form.episodes), free_episodes: Number(form.free_episodes),
+        coin_price_per_episode: Number(form.coin_price_per_episode),
+        coins_per_currency_unit: Number(form.coins_per_currency_unit), currency: form.currency,
+        whole_price: form.whole_price === "" ? null : Number(form.whole_price),
+        viewers: Number(form.viewers), template_id: form.template_id,
+        assumptions: {
+          free_to_paid_conversion: Number(form.free_to_paid_conversion),
+          paying_user_arpu: form.paying_user_arpu === "" ? null : Number(form.paying_user_arpu),
+          ad_revenue_per_view: Number(form.ad_revenue_per_view),
+          conservative_multiplier: Number(form.conservative_multiplier),
+          neutral_multiplier: Number(form.neutral_multiplier),
+          optimistic_multiplier: Number(form.optimistic_multiplier),
+        }})});
+      setResult(data);
+    } catch (e: any) { setErr(e.message); setResult(null); }
+  }
+  return (
+    <section className="bx-card">
+      <span className="bx-card-kicker">Distribution Pricing · G15</span>
+      <h2>分发定价模拟（纯测算，不接支付）</h2>
+      <p style={{color: "var(--bx-amber)", fontSize: 13}}>假设值，可修改，非真实数据：转化率、ARPU、广告收入与分档倍数均为假设输入；模板值为公开口径参考，可修改。</p>
+      <div style={{display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, margin: "14px 0"}}>
+        <label style={{fontSize: 12}}>定价模板（公开口径参考，可改）
+          <select className="bx-select" style={{width: "100%", marginTop: 4}} value={form.template_id}
+            onChange={e => {const id = e.target.value; setForm((f: any) => PRICING_TEMPLATES[id].apply({...f, template_id: id}));}}>
+            {Object.entries(PRICING_TEMPLATES).map(([id, t]) => <option key={id} value={id}>{t.label}</option>)}
+          </select>
+          <span style={{color: "var(--bx-muted)"}}>{PRICING_TEMPLATES[form.template_id].note}</span>
+        </label>
+        {numFields.map(([k, label]) => (
+          <label key={k} style={{fontSize: 12, color: "var(--bx-muted)"}}>{label}
+            <input className="bx-input" type="number" step="any" style={{width: "100%", marginTop: 4}}
+              value={form[k]} onChange={e => set(k, e.target.value)} />
+          </label>
+        ))}
+        <label style={{fontSize: 12, color: "var(--bx-muted)"}}>整剧打包价 whole_price（可选）
+          <input className="bx-input" type="number" step="any" style={{width: "100%", marginTop: 4}}
+            value={form.whole_price} onChange={e => set("whole_price", e.target.value)} />
+        </label>
+        <label style={{fontSize: 12, color: "var(--bx-muted)"}}>假设：付费用户 ARPU（可选，填了优先于逐集总价）
+          <input className="bx-input" type="number" step="any" style={{width: "100%", marginTop: 4}}
+            value={form.paying_user_arpu} onChange={e => set("paying_user_arpu", e.target.value)} />
+        </label>
+        <label style={{fontSize: 12, color: "var(--bx-muted)"}}>货币 currency
+          <input className="bx-input" style={{width: "100%", marginTop: 4}} value={form.currency}
+            onChange={e => set("currency", e.target.value)} />
+        </label>
+      </div>
+      <button className="bx-btn bx-btn-primary" onClick={run}>开始测算</button>
+      {err && <p className="bx-error">测算失败：{err}（请检查免费集数不超过总集数等输入）</p>}
+      {result && (
+        <div style={{marginTop: 14}}>
+          <p style={{fontSize: 14}}>付费墙位置：<b>{result.paywall_position ? `第 ${result.paywall_position} 集开始付费` : "无付费墙（全免费）"}</b>
+            ｜付费集数 {result.paid_episodes}｜单集实际价 {result.per_episode_currency_price} {result.currency}
+            ｜逐集买全总价 {result.episode_purchase_total} {result.currency}
+            {result.whole_price != null && <>｜整剧打包价 {result.whole_price} {result.currency}（{result.comparison.cheaper_option === "whole_series" ? "打包更便宜" : result.comparison.cheaper_option === "per_episode" ? "逐集更便宜" : "两者相等"}，差额 {result.comparison.saving}）</>}
+          </p>
+          <table className="bx-table">
+            <thead><tr><th>档位（假设倍数）</th><th>有效转化率</th><th>模拟付费人数</th><th>付费收入</th><th>广告收入</th><th>总收入</th></tr></thead>
+            <tbody>
+              {result.revenue_scenarios.map((s: any) => (
+                <tr key={s.tier}><td>{{conservative: "保守", neutral: "中性", optimistic: "乐观"}[s.tier as string] || s.tier} ×{s.multiplier}</td>
+                  <td>{s.effective_conversion}</td><td>{s.paying_users}</td>
+                  <td>{s.paid_revenue}</td><td>{s.ad_revenue}</td><td>{s.total_revenue}</td></tr>
+              ))}
+            </tbody>
+          </table>
+          <p style={{fontSize: 12, color: "var(--bx-amber)"}}>{result.note}；假设回显：{JSON.stringify(result.assumptions)}</p>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function App() {
   const [health, setHealth] = useState<any>(null);
   const [projects, setProjects] = useState<any[]>([]);
@@ -490,6 +599,8 @@ function App() {
           {costs && <p style={{fontSize: 12, color: "var(--bx-muted)"}}>{costs.note}</p>}
         </section>
       )}
+
+      <PricingPanel />
     </main>
   );
 }

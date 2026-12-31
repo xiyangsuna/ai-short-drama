@@ -15,9 +15,9 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from app import db, mastering
+from app import db, mastering, pricing
 from app.scripts import current_engine, generate as generate_script_data
 from app.storyboard import RATES, build_shots, cost_entries_for_shot, validate_shot
 from app.templates import TEMPLATES, get_template
@@ -1059,6 +1059,51 @@ def get_export(export_id: int):
     if record is None:
         raise HTTPException(404, "导出记录不存在")
     return record
+
+
+# ---------- G15：分发定价模拟（纯测算、无状态、不落库、不接支付） ----------
+
+class PricingAssumptions(BaseModel):
+    free_to_paid_conversion: float = Field(default=0.05, ge=0, le=1)
+    paying_user_arpu: Optional[float] = Field(default=None, ge=0)
+    ad_revenue_per_view: float = Field(default=0.0, ge=0)
+    conservative_multiplier: float = Field(default=0.5, ge=0)
+    neutral_multiplier: float = Field(default=1.0, ge=0)
+    optimistic_multiplier: float = Field(default=1.5, ge=0)
+
+
+class PricingSimulateIn(BaseModel):
+    episodes: int = Field(ge=1)
+    free_episodes: int = Field(ge=0)
+    coin_price_per_episode: float = Field(ge=0)
+    # 兑换比：多少金币 = 1 单位货币（如 100 金币 = 1 美元填 100）
+    coins_per_currency_unit: float = Field(gt=0)
+    currency: str = "USD"
+    whole_price: Optional[float] = Field(default=None, ge=0)
+    viewers: int = Field(default=0, ge=0)
+    template_id: Optional[str] = None
+    assumptions: PricingAssumptions = PricingAssumptions()
+
+    @model_validator(mode="after")
+    def _check_free_le_episodes(self):
+        if self.free_episodes > self.episodes:
+            raise ValueError("free_episodes 不能大于 episodes")
+        return self
+
+
+@app.get("/api/pricing/templates")
+def pricing_templates():
+    return {"items": pricing.get_templates(), "total": len(pricing.get_templates()),
+            "note": pricing.TEMPLATE_NOTE}
+
+
+@app.post("/api/pricing/simulate")
+def pricing_simulate(body: PricingSimulateIn):
+    """无状态测算：不落库、不接支付；假设值原样回显并附假设说明。"""
+    result = pricing.simulate(body.model_dump())
+    if body.template_id:
+        result["template_id"] = body.template_id
+    return result
 
 
 @app.get("/api/exports/{export_id}/download")
