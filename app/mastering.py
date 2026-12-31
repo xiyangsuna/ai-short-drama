@@ -224,7 +224,9 @@ def assemble_episode(shots: list[dict], out_path: Path, *,
                     f"asetpts=PTS-STARTPTS[a{i}]")
     concat_in = "".join(f"[v{i}]" for i in range(n))
     if has_audio:
-        concat_in += "".join(f"[a{i}]" for i in range(n))
+        # concat v=1:a=1 要求输入按段交错 [v0][a0][v1][a1]...，
+        # 若先排全部视频再排全部音频，第 2 段的视频会接到音频 pad 上报错
+        concat_in = "".join(f"[v{i}][a{i}]" for i in range(n))
         filters.append(f"{concat_in}concat=n={n}:v=1:a=1[vcat][acat]")
     else:
         filters.append(f"{concat_in}concat=n={n}:v=1:a=0[vcat]")

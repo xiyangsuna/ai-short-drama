@@ -11,6 +11,7 @@
 - [x] 9. pytest 覆盖数据层、角色卡、分镜、账本、降级、审批（本地实测 14 passed）
 - [x] 10. 前端本地构建验证（tsc + vite build 通过）
 - [x] 13. G1 整集拼接导出：SRT 生成/下载、TTS 三路抽象（muse 桥接/本地探测/none 降级标注）、FFmpeg 拼接（缺镜拒拼）、导出入库与下载；G1 E2E 实测通过（25.0s/720x1280/软字幕/audio=none，素材复用已标注）
+- [x] 13b. 配音实测收尾（2026-12-31）：Muse 桥接 TTS 5 条真实音频经 /result 回填（job 2–6 completed），整集导出混入音轨（audio_engine=muse、软字幕轨保留、25.0s/720x1280、音轨抽查台词段约 -22dB/填充段静音）；顺带修复 mastering concat 交错输入 bug，pytest 30 passed；日志 tts-e2e-log.json（素材复用标注保留）
 - [x] 14. 成本口径：废片率 + 成品分钟成本（含废片）+ unit_estimate + 前端按钮标价
 - [x] 15. G2 分发包：封面帧/AI 标识/抖音口径 metadata.json/合规自检清单
 - [x] 16. G3 样片阶段门：production_stage + 前 3 集限制 + 切换留痕
