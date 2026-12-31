@@ -100,6 +100,38 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS exports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    episode INTEGER NOT NULL DEFAULT 1,
+    kind TEXT NOT NULL DEFAULT 'episode',
+    file_path TEXT,
+    srt_path TEXT,
+    duration_sec REAL,
+    size_bytes INTEGER,
+    audio_engine TEXT NOT NULL DEFAULT 'none',
+    subtitle_mode TEXT NOT NULL DEFAULT 'none',
+    test_material_reuse INTEGER NOT NULL DEFAULT 0,
+    meta TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shot_takes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shot_id INTEGER NOT NULL REFERENCES shots(id),
+    take_no INTEGER NOT NULL DEFAULT 1,
+    video_ref TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    selected INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stage_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    from_stage TEXT NOT NULL DEFAULT '',
+    to_stage TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cost_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -143,8 +175,11 @@ def connect() -> Iterator[sqlite3.Connection]:
 # 旧库（v0.2 首版）缺的新列，init 时按需补齐（CREATE TABLE IF NOT EXISTS 不会改旧表）
 _MIGRATIONS = {
     "shots": {"video_ref": "TEXT"},
-    "jobs": {"result_file": "TEXT", "result_duration_sec": "REAL", "fail_reason": "TEXT"},
+    "jobs": {"result_file": "TEXT", "result_duration_sec": "REAL", "fail_reason": "TEXT",
+             "batch_id": "TEXT", "take_no": "INTEGER NOT NULL DEFAULT 1",
+             "unit_estimate": "REAL"},
     "cost_ledger": {"billing": "TEXT NOT NULL DEFAULT ''"},
+    "projects": {"production_stage": "TEXT NOT NULL DEFAULT 'sample'"},
 }
 
 
@@ -168,10 +203,10 @@ def create_project(data: dict) -> dict:
     now = _now()
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO projects (title, kind, genre, episodes, status, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, 'draft', ?, ?)",
+            "INSERT INTO projects (title, kind, genre, episodes, status, production_stage,"
+            " created_at, updated_at) VALUES (?, ?, ?, ?, 'draft', ?, ?, ?)",
             (data["title"], data.get("kind", "短剧"), data.get("genre", "都市逆袭"),
-             int(data.get("episodes", 1)), now, now),
+             int(data.get("episodes", 1)), data.get("production_stage", "sample"), now, now),
         )
         return _row(conn.execute("SELECT * FROM projects WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -403,10 +438,13 @@ def create_job(data: dict) -> dict:
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO jobs (project_id, shot_id, type, tier, provider, status, approval,"
-            " prompt, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " prompt, note, batch_id, take_no, unit_estimate, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (data.get("project_id"), data.get("shot_id"), data.get("type", "video"),
              data.get("tier", "draft_480p"), data["provider"], data["status"],
-             data["approval"], data.get("prompt", ""), data.get("note", ""), now, now),
+             data["approval"], data.get("prompt", ""), data.get("note", ""),
+             data.get("batch_id"), int(data.get("take_no", 1)),
+             data.get("unit_estimate"), now, now),
         )
         return _row(conn.execute("SELECT * FROM jobs WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -518,6 +556,128 @@ def add_cost_entries(project_id: int, entries: list[dict]) -> list[dict]:
             saved.append(_row(conn.execute(
                 "SELECT * FROM cost_ledger WHERE id = ?", (cur.lastrowid,)).fetchone()))
     return saved
+
+
+def set_project_stage(project_id: int, stage: str, note: str = "") -> Optional[dict]:
+    """切换生产阶段并留痕（G3 样片先行阶段门）。"""
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if row is None:
+            return None
+        old = row["production_stage"] if "production_stage" in row.keys() else "sample"
+        conn.execute(
+            "UPDATE projects SET production_stage = ?, updated_at = ? WHERE id = ?",
+            (stage, _now(), project_id))
+        conn.execute(
+            "INSERT INTO stage_history (project_id, from_stage, to_stage, note, created_at)"
+            " VALUES (?, ?, ?, ?, ?)", (project_id, old or "sample", stage, note, _now()))
+        return _row(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+
+
+def list_stage_history(project_id: int) -> list[dict]:
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM stage_history WHERE project_id = ? ORDER BY id",
+            (project_id,)).fetchall()]
+
+
+def list_shots_by_episode(project_id: int, episode: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shots WHERE project_id = ? AND episode = ? ORDER BY shot",
+            (project_id, episode)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["violations"] = json.loads(d["violations"])
+        out.append(d)
+    return out
+
+
+# ---------- takes（G5 多 take） ----------
+
+def add_take(shot_id: int, video_ref: str, source: str = "") -> dict:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(take_no), 0) AS m FROM shot_takes WHERE shot_id = ?",
+            (shot_id,)).fetchone()
+        take_no = int(row["m"]) + 1
+        cur = conn.execute(
+            "INSERT INTO shot_takes (shot_id, take_no, video_ref, source, selected, created_at)"
+            " VALUES (?, ?, ?, ?, 0, ?)", (shot_id, take_no, video_ref, source, _now()))
+        return _take_out(conn.execute(
+            "SELECT * FROM shot_takes WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def _take_out(row) -> dict:
+    d = dict(row)
+    d["selected"] = bool(d["selected"])
+    return d
+
+
+def list_takes(shot_id: int) -> list[dict]:
+    with connect() as conn:
+        return [_take_out(r) for r in conn.execute(
+            "SELECT * FROM shot_takes WHERE shot_id = ? ORDER BY take_no",
+            (shot_id,)).fetchall()]
+
+
+def select_take(shot_id: int, take_id: int) -> Optional[dict]:
+    """选定某个 take 为正式版：同步 shots.video_ref。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM shot_takes WHERE id = ? AND shot_id = ?",
+            (take_id, shot_id)).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE shot_takes SET selected = 0 WHERE shot_id = ?", (shot_id,))
+        conn.execute("UPDATE shot_takes SET selected = 1 WHERE id = ?", (take_id,))
+        conn.execute("UPDATE shots SET video_ref = ? WHERE id = ?", (row["video_ref"], shot_id))
+        return _take_out(conn.execute(
+            "SELECT * FROM shot_takes WHERE id = ?", (take_id,)).fetchone())
+
+
+# ---------- exports（G1/G2 导出产物） ----------
+
+def create_export(data: dict) -> dict:
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO exports (project_id, episode, kind, file_path, srt_path,"
+            " duration_sec, size_bytes, audio_engine, subtitle_mode,"
+            " test_material_reuse, meta, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (data["project_id"], data.get("episode", 1), data.get("kind", "episode"),
+             data.get("file_path"), data.get("srt_path"), data.get("duration_sec"),
+             data.get("size_bytes"), data.get("audio_engine", "none"),
+             data.get("subtitle_mode", "none"),
+             1 if data.get("test_material_reuse") else 0,
+             json.dumps(data.get("meta", {}), ensure_ascii=False), _now()))
+        return _export_out(conn.execute(
+            "SELECT * FROM exports WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def _export_out(row) -> dict:
+    d = dict(row)
+    d["meta"] = json.loads(d["meta"])
+    d["test_material_reuse"] = bool(d["test_material_reuse"])
+    return d
+
+
+def list_exports(project_id: Optional[int] = None) -> list[dict]:
+    with connect() as conn:
+        if project_id is None:
+            rows = conn.execute("SELECT * FROM exports ORDER BY id").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM exports WHERE project_id = ? ORDER BY id",
+                (project_id,)).fetchall()
+    return [_export_out(r) for r in rows]
+
+
+def get_export(export_id: int) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM exports WHERE id = ?", (export_id,)).fetchone()
+    return _export_out(row) if row else None
 
 
 def list_costs(project_id: int) -> list[dict]:

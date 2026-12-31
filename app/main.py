@@ -7,15 +7,22 @@
 
 from __future__ import annotations
 
+import json
 import os
+import uuid
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app import db
+from app import db, mastering
 from app.scripts import current_engine, generate as generate_script_data
 from app.storyboard import RATES, build_shots, cost_entries_for_shot, validate_shot
+from app.templates import TEMPLATES, get_template
+
+SAMPLE_STAGE_MAX_EPISODE = 3  # G3：样片阶段只允许前 3 集建生成任务
 
 VERSION = "0.2.0"
 
@@ -35,6 +42,7 @@ class ProjectIn(BaseModel):
     kind: str = "短剧"  # 短剧|短视频|漫剧
     genre: str = "都市逆袭"
     episodes: int = 1
+    production_stage: str = "sample"  # sample=样片先行 | full=全量生产（G3）
 
 
 class CharacterIn(BaseModel):
@@ -282,8 +290,34 @@ def update_shot(shot_id: int, data: ShotUpdate):
 
 # ---------- 生成任务（逐条审批） ----------
 
+def _unit_estimate(job_type: str, tier: str, duration_sec: float) -> float:
+    """单次生成动作的预估成本（本地费率，G6：任务/导出清单都带 unit_estimate）。"""
+    if job_type == "tts":
+        return round(duration_sec * 0.5, 2)  # 配音本地预估费率 0.5 credits/秒
+    rate = RATES.get(tier, RATES["draft_480p"])
+    return round(duration_sec * rate["credits_per_sec"], 2)
+
+
+def _check_stage_gate(project_id: Optional[int], shot_id: Optional[int]) -> None:
+    """G3 阶段门：样片阶段只允许前 SAMPLE_STAGE_MAX_EPISODE 集建生成任务。"""
+    if project_id is None or shot_id is None:
+        return
+    project = db.get_project(project_id)
+    if project is None:
+        return
+    if (project.get("production_stage") or "sample") != "sample":
+        return
+    shot = db.get_shot(shot_id)
+    if shot is not None and int(shot.get("episode", 1)) > SAMPLE_STAGE_MAX_EPISODE:
+        raise HTTPException(
+            409,
+            f"样片阶段（sample）只允许前 {SAMPLE_STAGE_MAX_EPISODE} 集建生成任务，"
+            f"该分镜属于第 {shot['episode']} 集；请先切换项目阶段为 full 再继续")
+
+
 @app.post("/api/jobs")
 def create_job(job: JobIn):
+    _check_stage_gate(job.project_id, job.shot_id)
     provider = job.provider or os.getenv("VIDEO_PROVIDER", "none")
     if provider == "none":
         status, approval, note = "prompt_only", "not_required", "未配置生成provider，仅产出提示词任务单"
@@ -297,11 +331,17 @@ def create_job(job: JobIn):
         status, approval, note = "pending_approval", "pending", "付费生成待审批，批准前不会调用provider"
     data = job.model_dump()
     data.pop("provider", None)
+    duration = 0.0
+    if job.shot_id is not None:
+        shot = db.get_shot(job.shot_id)
+        if shot is not None:
+            duration = float(shot["duration_sec"])
     item = db.create_job({
         **data, "provider": provider,
         "status": status, "approval": approval, "note": note,
+        "unit_estimate": _unit_estimate(job.type, job.tier, duration),
     })
-    if provider == "muse" and job.project_id is not None:
+    if provider == "muse" and job.project_id is not None and job.type == "video":
         # Muse 生成没有对外单价：estimated 用本地费率预估，actual 留 null 并标注计费口径
         duration = 0.0
         if job.shot_id is not None:
@@ -350,6 +390,10 @@ def export_jobs(provider: str = "muse", status: str = "approved"):
             "status": job["status"],
             "tier": job["tier"],
             "prompt": job["prompt"] or (shot["prompt"] if shot else ""),
+            "type": job["type"],
+            "batch_id": job.get("batch_id"),
+            "take_no": job.get("take_no", 1),
+            "unit_estimate": job.get("unit_estimate"),
             "dialogue": shot["dialogue"] if shot else "",
             "duration_sec": shot["duration_sec"] if shot else None,
             "resolution": "720x1280",
@@ -382,8 +426,11 @@ def submit_job_result(job_id: int, body: JobResultIn):
     if job["status"] != "approved":
         raise HTTPException(409, f"任务当前状态 {job['status']} 不可回填（须先审批通过）")
     updated = db.complete_job(job_id, body.result_file, body.duration_sec, body.note)
-    if job["shot_id"] is not None:
-        db.set_shot_video_ref(job["shot_id"], body.result_file)
+    if job["shot_id"] is not None and job["type"] == "video":
+        # G5：回填的视频成为该镜的一个 take 并自动选为正式版（旧 take 保留可改选）
+        db.add_take(job["shot_id"], body.result_file, source=f"job:{job_id}")
+        takes = db.list_takes(job["shot_id"])
+        db.select_take(job["shot_id"], takes[-1]["id"])
     return updated
 
 
@@ -426,4 +473,377 @@ def get_costs(project_id: int):
     for item in items:
         totals[item["tier"]] = round(totals.get(item["tier"], 0.0) + item["estimated_credits"], 2)
     totals["grand_total"] = round(sum(totals[t] for t in RATES), 2)
-    return {"project_id": project_id, "items": items, "totals": totals}
+    # 废片率：统计纳入 failed/retry 的真实生成尝试（provider=none 的任务单不算尝试）
+    jobs = [j for j in db.list_jobs(project_id) if j["provider"] != "none"]
+    total_attempts = len(jobs)
+    failed_attempts = sum(1 for j in jobs if j["status"] == "failed")
+    waste_rate = round(failed_attempts / total_attempts, 4) if total_attempts else 0.0
+    shots = db.list_shots(project_id)
+    finished_sec = sum(float(s["duration_sec"]) for s in shots if s.get("video_ref"))
+    finished_min = finished_sec / 60 if finished_sec else 0.0
+    per_min = (round(totals["grand_total"] / finished_min, 2)
+               if finished_min > 0 else None)
+    return {
+        "project_id": project_id, "items": items, "totals": totals,
+        "attempts": {"total": total_attempts, "failed": failed_attempts},
+        "waste_rate": waste_rate,
+        "finished_duration_sec": round(finished_sec, 2),
+        "cost_per_finished_minute_incl_waste": per_min,
+        "note": "废片率=失败生成尝试/总生成尝试；成品分钟成本（含废片）按账本预估总额/已回填成片时长计算，费率为本地预估非真实报价",
+    }
+
+
+# ---------- G5：批量生成 + 多 take ----------
+
+class BatchJobsIn(BaseModel):
+    project_id: int
+    episode: int = 1
+    provider: str = "muse"
+    tier: str = "draft_480p"
+    type: str = "video"
+
+
+@app.post("/api/jobs/batch")
+def create_jobs_batch(body: BatchJobsIn):
+    """整集批量建桥接任务：同批共用 batch_id，逐镜带 unit_estimate。"""
+    if db.get_project(body.project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    shots = db.list_shots_by_episode(body.project_id, body.episode)
+    if not shots:
+        raise HTTPException(400, "该集没有分镜，无法批量建任务")
+    for s in shots:
+        _check_stage_gate(body.project_id, s["id"])
+    batch_id = uuid.uuid4().hex[:12]
+    items = []
+    for s in shots:
+        job = create_job(JobIn(project_id=body.project_id, shot_id=s["id"],
+                               type=body.type, tier=body.tier, provider=body.provider))
+        with db.connect() as conn:
+            conn.execute("UPDATE jobs SET batch_id = ? WHERE id = ?", (batch_id, job["id"]))
+        job["batch_id"] = batch_id
+        items.append(job)
+    return {"batch_id": batch_id, "items": items, "total": len(items)}
+
+
+class TakeIn(BaseModel):
+    video_ref: str
+    source: str = "manual"
+
+
+@app.get("/api/shots/{shot_id}/takes")
+def list_takes(shot_id: int):
+    if db.get_shot(shot_id) is None:
+        raise HTTPException(404, "分镜不存在")
+    items = db.list_takes(shot_id)
+    return {"items": items, "total": len(items)}
+
+
+@app.post("/api/shots/{shot_id}/takes")
+def add_take(shot_id: int, body: TakeIn):
+    if db.get_shot(shot_id) is None:
+        raise HTTPException(404, "分镜不存在")
+    return db.add_take(shot_id, body.video_ref, body.source)
+
+
+@app.post("/api/shots/{shot_id}/takes/{take_id}/select")
+def select_take(shot_id: int, take_id: int):
+    take = db.select_take(shot_id, take_id)
+    if take is None:
+        raise HTTPException(404, "take 不存在")
+    return take
+
+
+# ---------- G3：生产阶段 ----------
+
+class StageIn(BaseModel):
+    stage: str  # sample | full
+    note: str = ""
+
+
+@app.post("/api/projects/{project_id}/stage")
+def set_stage(project_id: int, body: StageIn):
+    if body.stage not in ("sample", "full"):
+        raise HTTPException(400, "stage 只能是 sample 或 full")
+    project = db.set_project_stage(project_id, body.stage, body.note)
+    if project is None:
+        raise HTTPException(404, "项目不存在")
+    project["stage_history"] = db.list_stage_history(project_id)
+    return project
+
+
+# ---------- G4：模板起项 ----------
+
+@app.get("/api/templates")
+def list_templates():
+    items = [{k: t[k] for k in ("id", "name", "genre", "summary")} for t in TEMPLATES]
+    return {"items": items, "total": len(items)}
+
+
+class FromTemplateIn(BaseModel):
+    template_id: str
+    title: Optional[str] = None
+
+
+@app.post("/api/projects/from-template")
+def create_from_template(body: FromTemplateIn):
+    tpl = get_template(body.template_id)
+    if tpl is None:
+        raise HTTPException(404, "模板不存在")
+    project = db.create_project({
+        "title": body.title or tpl["name"], "kind": "短剧",
+        "genre": tpl["genre"], "episodes": 1, "production_stage": "sample"})
+    characters = [db.create_character({**c, "project_id": project["id"]})
+                  for c in tpl["characters"]]
+    saved = db.save_episodes(project["id"], [tpl["episode1"]], engine="template")
+    return {
+        "project": project, "characters": characters, "episodes_data": saved,
+        "engine": "template", "ai_generated": True,
+        "note": "骨架由题材模板生成（template），角色卡为草稿未锁定；首集含开头铺垫场",
+    }
+
+
+# ---------- G1/G2：整集拼接导出 + 分发包 ----------
+
+class ExportIn(BaseModel):
+    subtitle_mode: str = "external"  # burn | external | none
+    use_tts: bool = True
+    distribution: bool = True
+
+
+def _episode_shots_or_404(project_id: int, episode: int) -> list[dict]:
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    shots = db.list_shots_by_episode(project_id, episode)
+    if not shots:
+        raise HTTPException(400, "该集没有分镜，无法导出")
+    return shots
+
+
+@app.get("/api/projects/{project_id}/episodes/{episode}/subtitles")
+def download_subtitles(project_id: int, episode: int):
+    """按分镜台词+时长生成 SRT 并提供下载（同时存到导出目录）。"""
+    shots = _episode_shots_or_404(project_id, episode)
+    srt = mastering.build_srt(shots)
+    out_dir = mastering.export_dir() / f"project-{project_id}" / f"episode-{episode}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "subtitles.srt"
+    path.write_text(srt, encoding="utf-8")
+    return FileResponse(str(path), media_type="application/x-subrip",
+                        filename=f"p{project_id}-e{episode}.srt")
+
+
+@app.get("/api/tts/status")
+def tts_status():
+    """TTS 三路状态：muse 桥接恒可用（靠回填）；本地引擎为实测探测结果。"""
+    local = mastering.detect_local_tts()
+    return {
+        "providers": [
+            {"engine": "muse", "available": True,
+             "note": "桥接：导出 type=tts 任务，智能体生成音频后回填 result_file"},
+            {"engine": local["engine"] or "local", "available": local["available"],
+             "checked": local["checked"], "notes": local["notes"]},
+            {"engine": "none", "available": True,
+             "note": "降级：仅字幕，成片元数据标注 audio=none"},
+        ]
+    }
+
+
+@app.post("/api/projects/{project_id}/episodes/{episode}/tts-jobs")
+def create_tts_jobs(project_id: int, episode: int):
+    """导出该集台词清单为 muse 桥接 TTS 任务（整集批量，type=tts）。"""
+    shots = _episode_shots_or_404(project_id, episode)
+    batch_id = uuid.uuid4().hex[:12]
+    items = []
+    characters = {c["name"]: c for c in db.list_characters(project_id)}
+    for s in shots:
+        speaker, text = mastering.parse_dialogue(s["dialogue"])
+        if not text:
+            continue
+        voice = characters.get(speaker, {}).get("voice", "")
+        job = create_job(JobIn(project_id=project_id, shot_id=s["id"], type="tts",
+                               provider="muse", prompt=text))
+        with db.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET batch_id = ?, note = ? WHERE id = ?",
+                (batch_id, f"TTS台词清单：{speaker or '旁白'}（音色：{voice or '未指定'}）：{text}",
+                 job["id"]))
+        job["batch_id"] = batch_id
+        job["speaker"] = speaker
+        job["text"] = text
+        items.append(job)
+    return {"batch_id": batch_id, "items": items, "total": len(items),
+            "engine": "muse", "note": "TTS 桥接任务：审批后由智能体生成音频并回填"}
+
+
+def _completed_tts_audio(project_id: int) -> dict[int, str]:
+    out = {}
+    for j in db.list_jobs(project_id):
+        if (j["type"] == "tts" and j["status"] == "completed"
+                and j.get("result_file") and Path(j["result_file"]).exists()):
+            out[j["shot_id"]] = j["result_file"]
+    return out
+
+
+@app.post("/api/projects/{project_id}/episodes/{episode}/export")
+def export_episode(project_id: int, episode: int, body: ExportIn):
+    project = db.get_project(project_id)
+    if project is None:
+        raise HTTPException(404, "项目不存在")
+    shots = _episode_shots_or_404(project_id, episode)
+    # 校验每镜都有可用的 video_ref，缺镜明确报清单，不拼残集
+    missing = []
+    for s in shots:
+        ref = s.get("video_ref")
+        if not ref or not Path(ref).exists():
+            missing.append({"shot_id": s["id"], "shot": s["shot"],
+                            "reason": "无 video_ref" if not ref else "video_ref 文件不存在"})
+    if missing:
+        raise HTTPException(400, {"message": "缺镜，拒绝拼残集", "missing": missing})
+    out_dir = mastering.export_dir() / f"project-{project_id}" / f"episode-{episode}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 字幕 SRT（存文件；burn/external 时随导出使用）
+    srt_text = mastering.build_srt(shots)
+    srt_path = out_dir / "subtitles.srt"
+    srt_path.write_text(srt_text, encoding="utf-8")
+
+    # 配音：优先已回填的 muse TTS 音频，其次本地引擎，都没有则 audio=none
+    audio_files: dict[int, str] = {}
+    audio_engine = "none"
+    if body.use_tts:
+        audio_files = _completed_tts_audio(project_id)
+        audio_files = {sid: f for sid, f in audio_files.items()
+                       if any(s["id"] == sid for s in shots)}
+        if audio_files:
+            audio_engine = "muse"
+        else:
+            local = mastering.detect_local_tts()
+            if local["available"]:
+                made = {}
+                try:
+                    for s in shots:
+                        _, text = mastering.parse_dialogue(s["dialogue"])
+                        if not text:
+                            continue
+                        f = out_dir / "tts" / f"shot-{s['shot']}.wav"
+                        mastering.synthesize_local(text, f)
+                        made[s["id"]] = str(f)
+                    if made:
+                        audio_files, audio_engine = made, local["engine"]
+                except RuntimeError:
+                    audio_files, audio_engine = {}, "none"
+    distinct_refs = {s["video_ref"] for s in shots}
+    test_reuse = len(distinct_refs) < len(shots)
+    meta = {
+        "audio": audio_engine, "audio_engine": audio_engine,
+        "subtitle_mode": body.subtitle_mode,
+        "test_material_reuse": test_reuse,
+        "test_material_note": ("部分镜头复用了同一视频文件作为测试素材，非真实分镜成片"
+                               if test_reuse else ""),
+        "ai_generated": True,
+    }
+    result = mastering.assemble_episode(
+        shots, out_dir / "final.mp4", audio_files=audio_files,
+        srt_path=srt_path if body.subtitle_mode in ("burn", "external") else None,
+        subtitle_mode=body.subtitle_mode)
+    meta["probe"] = {k: result[k] for k in
+                     ("duration_sec", "width", "height", "has_audio", "has_subtitle_stream")}
+    record = db.create_export({
+        "project_id": project_id, "episode": episode, "kind": "episode",
+        "file_path": result["file"],
+        "srt_path": str(srt_path) if body.subtitle_mode != "none" else None,
+        "duration_sec": result["duration_sec"], "size_bytes": result["size_bytes"],
+        "audio_engine": audio_engine, "subtitle_mode": body.subtitle_mode,
+        "test_material_reuse": test_reuse, "meta": meta})
+    response = {"export": record, "probe": meta["probe"]}
+    if body.distribution:
+        response["distribution"] = _build_distribution(
+            project, episode, shots, record, result, audio_engine, body.subtitle_mode,
+            test_reuse, out_dir)
+    return response
+
+
+def _build_distribution(project, episode, shots, export_record, probe_result,
+                        audio_engine, subtitle_mode, test_reuse, out_dir) -> dict:
+    """G2 分发包：封面帧 + AI 标识 + 平台元数据 JSON（抖音创作者中心预检口径）。"""
+    dist_dir = out_dir / "distribution"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    final_copy = dist_dir / "final.mp4"
+    import shutil as _shutil
+    _shutil.copyfile(export_record["file_path"], final_copy)
+    cover_path = dist_dir / "cover.jpg"
+    cover_status = "extracted_from_first_shot"
+    try:
+        r = mastering._run(["ffmpeg", "-y", "-v", "error", "-ss", "1",
+                            "-i", str(shots[0]["video_ref"]),
+                            "-frames:v", "1", str(cover_path)])
+        if r.returncode != 0 or not cover_path.exists():
+            raise RuntimeError(r.stderr[:200])
+    except Exception:  # noqa: BLE001
+        cover_status = "placeholder_missing"
+        cover_path = dist_dir / "cover.placeholder.txt"
+        cover_path.write_text("封面图占位：首镜帧提取失败，发布前须补真实封面图",
+                              encoding="utf-8")
+    ai_label = "本作品由 AI 生成（AI-generated content）"
+    metadata = {
+        "platform": "douyin",
+        "title": project["title"],
+        "genre": project["genre"],
+        "kind": project["kind"],
+        "episode": episode,
+        "episode_count": project["episodes"],
+        "duration_sec": probe_result["duration_sec"],
+        "resolution": "720x1280",
+        "orientation": "vertical",
+        "language": "zh-CN",
+        "ai_generated": True,
+        "ai_label_required": True,
+        "ai_label_text": ai_label,
+        "audio": audio_engine,
+        "subtitle": subtitle_mode,
+        "test_material_reuse": test_reuse,
+        "cover": cover_path.name,
+        "cover_status": cover_status,
+        "compliance_checklist": [
+            "AI 生成标识：已在元数据声明，发布时须在平台勾选 AI 标识并保留片头标识",
+            "素材来源：分镜视频经 Muse 桥接生成并回填，来源记录在 jobs 表",
+            "题材分级：发布前按平台分级口径人工确认",
+        ],
+    }
+    meta_path = dist_dir / "metadata.json"
+    meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+    record = db.create_export({
+        "project_id": project["id"], "episode": episode, "kind": "distribution",
+        "file_path": str(final_copy), "srt_path": export_record.get("srt_path"),
+        "duration_sec": probe_result["duration_sec"],
+        "size_bytes": probe_result["size_bytes"], "audio_engine": audio_engine,
+        "subtitle_mode": subtitle_mode, "test_material_reuse": test_reuse,
+        "meta": metadata})
+    return {"export_id": record["id"], "dir": str(dist_dir),
+            "metadata": metadata, "metadata_file": str(meta_path)}
+
+
+@app.get("/api/exports")
+def list_exports(project_id: Optional[int] = None):
+    items = db.list_exports(project_id)
+    return {"items": items, "total": len(items)}
+
+
+@app.get("/api/exports/{export_id}")
+def get_export(export_id: int):
+    record = db.get_export(export_id)
+    if record is None:
+        raise HTTPException(404, "导出记录不存在")
+    return record
+
+
+@app.get("/api/exports/{export_id}/download")
+def download_export(export_id: int):
+    record = db.get_export(export_id)
+    if record is None or not record.get("file_path"):
+        raise HTTPException(404, "导出记录不存在")
+    if not Path(record["file_path"]).exists():
+        raise HTTPException(404, "导出文件已不存在")
+    return FileResponse(record["file_path"], media_type="video/mp4",
+                        filename=Path(record["file_path"]).name)
