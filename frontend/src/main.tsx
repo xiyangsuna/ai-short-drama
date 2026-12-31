@@ -469,7 +469,7 @@ function App() {
           )}
           {costs && costs.items && costs.items.length > 0 && (
             <table className="bx-table">
-              <thead><tr><th>账本明细</th><th>模型</th><th>档位</th><th>分辨率</th><th>时长s</th><th>预估 credits</th></tr></thead>
+              <thead><tr><th>账本明细</th><th>模型</th><th>档位</th><th>分辨率</th><th>时长s</th><th>预估 credits</th><th>实际 credits</th><th>偏差 %</th></tr></thead>
               <tbody>
                 {costs.items.map((it: any) => (
                   <tr key={it.id}>
@@ -478,12 +478,15 @@ function App() {
                     <td>{it.tier}</td>
                     <td>{it.resolution}</td>
                     <td>{it.duration_sec}</td>
-                    <td>{it.estimated_credits}</td>
+                    <td>{it.estimated ?? it.estimated_credits}</td>
+                    <td>{(it.actual_or_null ?? it.actual_credits) != null ? (it.actual_or_null ?? it.actual_credits) : "未回填"}</td>
+                    <td>{it.variance_pct != null ? `${it.variance_pct}%` : "-"}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )}
+          {costs && costs.takes && <p style={{fontSize: 12, color: "var(--bx-muted)"}}>Take 统计：总 {costs.takes.totals.total_takes} · 已选定 {costs.takes.totals.selected} · 废弃 {costs.takes.totals.discarded} · 废弃率 {Math.round((costs.takes.totals.discard_rate ?? 0) * 100)}%{costs.actual_summary && <> · 实际回填 {costs.actual_summary.actual_coverage}（折算值非真实账单）</>}</p>}
           {costs && <p style={{fontSize: 12, color: "var(--bx-muted)"}}>{costs.note}</p>}
         </section>
       )}

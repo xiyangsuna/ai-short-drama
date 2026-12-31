@@ -110,6 +110,8 @@ class JobResultIn(BaseModel):
     result_file: str
     duration_sec: Optional[float] = None
     note: str = ""
+    # G6：显式传入的实际 credits（provider 账单值）；不传则按实测时长折算（见回填逻辑）
+    actual_credits: Optional[float] = None
 
 
 class JobFailIn(BaseModel):
@@ -351,6 +353,7 @@ def create_job(job: JobIn):
         tier = job.tier if job.tier in RATES else "draft_480p"
         db.add_cost_entries(job.project_id, [{
             "shot_id": job.shot_id,
+            "job_id": item["id"],
             "model": "muse-video",
             "tier": tier,
             "resolution": RATES[tier]["resolution"],
@@ -426,6 +429,17 @@ def submit_job_result(job_id: int, body: JobResultIn):
     if job["status"] != "approved":
         raise HTTPException(409, f"任务当前状态 {job['status']} 不可回填（须先审批通过）")
     updated = db.complete_job(job_id, body.result_file, body.duration_sec, body.note)
+    # G6 实际 vs 预估：回填该 job 对应账本条目的 actual。
+    # 口径：显式 actual_credits 优先（billing=explicit_actual_credits）；
+    # 否则用实测时长 duration_sec（存为 jobs.result_duration_sec）× 该 tier 本地费率
+    # 折算，billing=measured_duration_estimate —— 这是时长实测折算值，不是 provider 真实账单。
+    # 两者都没有（未传时长）则不回填，actual 保持 null（未回填），绝不编数。
+    if body.actual_credits is not None:
+        db.backfill_cost_actual(job, body.actual_credits, "explicit_actual_credits")
+    elif body.duration_sec is not None:
+        tier = job["tier"] if job["tier"] in RATES else "draft_480p"
+        measured = round(float(body.duration_sec) * RATES[tier]["credits_per_sec"], 2)
+        db.backfill_cost_actual(job, measured, "measured_duration_estimate")
     if job["shot_id"] is not None and job["type"] == "video":
         # G5：回填的视频成为该镜的一个 take 并自动选为正式版（旧 take 保留可改选）
         db.add_take(job["shot_id"], body.result_file, source=f"job:{job_id}")
@@ -468,11 +482,76 @@ def cost_rates():
 def get_costs(project_id: int):
     if db.get_project(project_id) is None:
         raise HTTPException(404, "项目不存在")
-    items = db.list_costs(project_id)
+    raw_items = db.list_costs(project_id)
     totals = {tier: 0.0 for tier in RATES}
-    for item in items:
+    for item in raw_items:
         totals[item["tier"]] = round(totals.get(item["tier"], 0.0) + item["estimated_credits"], 2)
     totals["grand_total"] = round(sum(totals[t] for t in RATES), 2)
+    # G6 实际 vs 预估：每条补 estimated / actual_or_null / variance_pct。
+    # actual 为空 = 未回填：variance 为 null，不拿预估冒充实际。
+    items = []
+    filled = [i for i in raw_items if i.get("actual_credits") is not None]
+    unfilled_count = len(raw_items) - len(filled)
+    for item in raw_items:
+        est = float(item["estimated_credits"])
+        actual = item.get("actual_credits")
+        variance = None
+        if actual is not None:
+            variance = (round((float(actual) - est) / est * 100, 2) if est
+                        else (0.0 if float(actual) == 0 else None))
+        items.append({**item, "estimated": est, "actual_or_null": actual,
+                      "variance_pct": variance,
+                      "actual_billing_note": (
+                          "measured_duration_estimate=实测时长×本地费率折算，非provider真实账单"
+                          if item.get("billing") == "measured_duration_estimate"
+                          else ("explicit_actual_credits=回填请求显式传入的实际值"
+                                if item.get("billing") == "explicit_actual_credits"
+                                else item.get("billing", "")))})
+    actual_total = round(sum(float(i["actual_credits"]) for i in filled), 2)
+    filled_est_total = round(sum(float(i["estimated_credits"]) for i in filled), 2)
+    actual_variance = (round((actual_total - filled_est_total) / filled_est_total * 100, 2)
+                       if filled and filled_est_total else None)
+    totals["actual_total"] = actual_total
+    totals["actual_grand_total"] = actual_total
+    totals["actual_estimated_total"] = filled_est_total
+    totals["actual_variance_pct"] = actual_variance
+    totals["actual_filled_count"] = len(filled)
+    totals["actual_unfilled_count"] = unfilled_count
+    actual_summary = {
+        "filled_count": len(filled), "unfilled_count": unfilled_count,
+        "total_count": len(raw_items),
+        "actual_coverage": (f"{len(filled)}/{len(raw_items)} 条已回填 actual，"
+                            f"{unfilled_count} 条未回填"),
+        "actual_total": actual_total,
+        "estimated_of_filled": filled_est_total,
+        "variance_pct": actual_variance,
+        "note": ("actual 合计仅统计已回填条目；未回填条目 actual_or_null 与 variance_pct 为 null。"
+                 "billing=measured_duration_estimate 为实测时长折算值，非 provider 真实账单；"
+                 "billing=explicit_actual_credits 为回填时显式传入值"),
+    }
+    # G6 take 统计：discarded = total_takes - selected（未选定的 take 含待选与废弃，
+    # 口径即「非正式版 take 数」）；废弃率 = discarded / total_takes（无 take 时为 0.0）。
+    shots_for_takes = db.list_shots(project_id)
+    all_takes = db.list_takes_for_project(project_id)
+    per_shot = []
+    for s in shots_for_takes:
+        st = [t for t in all_takes if t["shot_id"] == s["id"]]
+        sel = sum(1 for t in st if t["selected"])
+        per_shot.append({
+            "shot_id": s["id"], "shot": s["shot"],
+            "total_takes": len(st), "selected": sel,
+            "discarded": len(st) - sel,
+            "discard_rate": round((len(st) - sel) / len(st), 4) if st else 0.0})
+    t_total = sum(p["total_takes"] for p in per_shot)
+    t_selected = sum(p["selected"] for p in per_shot)
+    t_discarded = t_total - t_selected
+    takes_stats = {
+        "per_shot": per_shot,
+        "totals": {"total_takes": t_total, "selected": t_selected,
+                   "discarded": t_discarded,
+                   "discard_rate": round(t_discarded / t_total, 4) if t_total else 0.0},
+        "note": "discarded=total_takes-selected（未被选为正式版的 take 数，含待选）；废弃率=discarded/total_takes",
+    }
     # 废片率：统计纳入 failed/retry 的真实生成尝试（provider=none 的任务单不算尝试）
     jobs = [j for j in db.list_jobs(project_id) if j["provider"] != "none"]
     total_attempts = len(jobs)
@@ -485,6 +564,8 @@ def get_costs(project_id: int):
                if finished_min > 0 else None)
     return {
         "project_id": project_id, "items": items, "totals": totals,
+        "actual_summary": actual_summary,
+        "takes": takes_stats,
         "attempts": {"total": total_attempts, "failed": failed_attempts},
         "waste_rate": waste_rate,
         "finished_duration_sec": round(finished_sec, 2),

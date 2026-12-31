@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS cost_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
     shot_id INTEGER REFERENCES shots(id),
+    job_id INTEGER REFERENCES jobs(id),
     model TEXT NOT NULL DEFAULT 'video-default',
     tier TEXT NOT NULL,
     resolution TEXT NOT NULL,
@@ -178,7 +179,7 @@ _MIGRATIONS = {
     "jobs": {"result_file": "TEXT", "result_duration_sec": "REAL", "fail_reason": "TEXT",
              "batch_id": "TEXT", "take_no": "INTEGER NOT NULL DEFAULT 1",
              "unit_estimate": "REAL"},
-    "cost_ledger": {"billing": "TEXT NOT NULL DEFAULT ''"},
+    "cost_ledger": {"billing": "TEXT NOT NULL DEFAULT ''", "job_id": "INTEGER"},
     "projects": {"production_stage": "TEXT NOT NULL DEFAULT 'sample'"},
 }
 
@@ -546,10 +547,11 @@ def add_cost_entries(project_id: int, entries: list[dict]) -> list[dict]:
     with connect() as conn:
         for e in entries:
             cur = conn.execute(
-                "INSERT INTO cost_ledger (project_id, shot_id, model, tier, resolution,"
+                "INSERT INTO cost_ledger (project_id, shot_id, job_id, model, tier, resolution,"
                 " duration_sec, estimated_credits, actual_credits, billing, currency, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'credits', ?)",
-                (project_id, e.get("shot_id"), e.get("model", "video-default"), e["tier"],
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'credits', ?)",
+                (project_id, e.get("shot_id"), e.get("job_id"),
+                 e.get("model", "video-default"), e["tier"],
                  e["resolution"], e.get("duration_sec", 0), e["estimated_credits"],
                  e.get("actual_credits"), e.get("billing", ""), now),
             )
@@ -686,3 +688,41 @@ def list_costs(project_id: int) -> list[dict]:
             "SELECT * FROM cost_ledger WHERE project_id = ? ORDER BY id", (project_id,)
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def backfill_cost_actual(job: dict, actual_credits: float, billing: str) -> Optional[dict]:
+    """G6：桥接回填时把 actual 写回该 job 对应的账本条目。
+
+    关联优先 job_id（新建 muse 任务时写入）；旧数据无 job_id 时回退到
+    同 shot+tier 且 model='muse-video'、actual 仍为空的最早一条。
+    只更新一条，找不到对应条目返回 None（不新建、不编数）。
+    """
+    with connect() as conn:
+        row = None
+        if "job_id" in [r[1] for r in conn.execute("PRAGMA table_info(cost_ledger)")]:
+            row = conn.execute(
+                "SELECT * FROM cost_ledger WHERE job_id = ? ORDER BY id LIMIT 1",
+                (job["id"],)).fetchone()
+        if row is None and job.get("shot_id") is not None:
+            row = conn.execute(
+                "SELECT * FROM cost_ledger WHERE project_id = ? AND shot_id = ?"
+                " AND tier = ? AND model = 'muse-video' AND actual_credits IS NULL"
+                " ORDER BY id LIMIT 1",
+                (job.get("project_id"), job["shot_id"], job.get("tier", ""))).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE cost_ledger SET actual_credits = ?, billing = ? WHERE id = ?",
+            (round(float(actual_credits), 2), billing, row["id"]))
+        return _row(conn.execute(
+            "SELECT * FROM cost_ledger WHERE id = ?", (row["id"],)).fetchone())
+
+
+def list_takes_for_project(project_id: int) -> list[dict]:
+    """项目下全部 take（带 shot_id），供 /api/costs 的 take 统计。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT t.* FROM shot_takes t JOIN shots s ON s.id = t.shot_id"
+            " WHERE s.project_id = ? ORDER BY t.shot_id, t.take_no",
+            (project_id,)).fetchall()
+    return [_take_out(r) for r in rows]
