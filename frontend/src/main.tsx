@@ -52,7 +52,9 @@ function App() {
   const [shots, setShots] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
   const [costs, setCosts] = useState<any>(null);
+  const [exportInfo, setExportInfo] = useState<any>(null);
   const [error, setError] = useState("");
+  const currentProject = projects.find(p => p.id === projectId);
 
   const loadProjects = useCallback(async () => {
     const data = await api("/api/projects");
@@ -153,6 +155,26 @@ function App() {
     } catch (e: any) { setError(e.message); }
   }
 
+  async function switchStage(stage: string) {
+    if (!projectId) return;
+    try {
+      await api(`/api/projects/${projectId}/stage`, {
+        method: "POST", body: JSON.stringify({stage, note: "前端切换"}),
+      });
+      await loadProjects();
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function exportEpisode() {
+    if (!projectId) return;
+    try {
+      const data = await api(`/api/projects/${projectId}/episodes/1/export`, {
+        method: "POST", body: JSON.stringify({subtitle_mode: "external", use_tts: true, distribution: true}),
+      });
+      setExportInfo(data);
+    } catch (e: any) { setError(e.message); }
+  }
+
   async function approveJob(job: any, approved: boolean) {
     try {
       await api(`/api/jobs/${job.id}/approve`, {
@@ -190,6 +212,15 @@ function App() {
           </select>
           <button style={btn} onClick={genScript} disabled={!projectId}>生成剧本+分镜</button>
         </div>
+        {currentProject && <p style={{fontSize: 14}}>生产阶段：<b>{currentProject.production_stage === "full" ? "全量生产（full）" : "样片先行（sample，仅前3集可建生成任务）"}</b>
+          <button style={{...btn, marginLeft: 8}} onClick={() => switchStage(currentProject.production_stage === "full" ? "sample" : "full")}>
+            切换为{currentProject.production_stage === "full" ? "样片" : "全量"}</button>
+          <button style={{...btn, marginLeft: 8}} onClick={exportEpisode}>导出整集（第1集，含分发包）</button>
+        </p>}
+        {exportInfo && <p style={{fontSize: 14}}>已导出：{exportInfo.export.file_path} · 时长 {exportInfo.probe.duration_sec}s · {exportInfo.probe.width}x{exportInfo.probe.height} · 配音 {exportInfo.export.audio_engine}
+          {exportInfo.export.test_material_reuse && <span style={{color: "#b45309"}}>（含测试素材复用标注）</span>}
+          {exportInfo.distribution && <> · 分发包：{exportInfo.distribution.dir}</>}
+        </p>}
       </section>
 
       {projectId && (
@@ -251,7 +282,7 @@ function App() {
                     <td style={{padding: 4}}>{s.tail_frame_ref ? `尾帧→${s.tail_frame_ref}` : "-"}</td>
                     <td style={{whiteSpace: "nowrap"}}>
                       <button style={btn} onClick={() => saveShot(s)}>保存</button>
-                      <button style={btn} onClick={() => createJob(s)}>建任务</button>
+                      <button style={btn} onClick={() => createJob(s)}>生成本镜 · 预估 {Math.round(Number(s.duration_sec || 0) * RATES.draft_480p.credits_per_sec)} credits</button>
                     </td>
                   </tr>
                 );
@@ -267,7 +298,7 @@ function App() {
           {jobs.length === 0 && <p style={{color: "#888"}}>暂无生成任务。在分镜表点「建任务」创建。</p>}
           {jobs.map(j => (
             <div key={j.id} style={{fontSize: 14, marginBottom: 6}}>
-              任务#{j.id} 镜{j.shot_id ?? "-"} · {j.tier} · provider={j.provider} · 状态 {j.status} · 审批 {j.approval}
+              任务#{j.id} 镜{j.shot_id ?? "-"} · {j.tier} · provider={j.provider} · 状态 {j.status} · 审批 {j.approval}{j.unit_estimate != null && <> · 预估 {j.unit_estimate} credits</>}
               {j.status === "pending_approval" && <>
                 <button style={{...btn, marginLeft: 8}} onClick={() => approveJob(j, true)}>批准</button>
                 <button style={btn} onClick={() => approveJob(j, false)}>拒绝</button>
@@ -275,7 +306,9 @@ function App() {
               <span style={{color: "#888"}}> {j.note}</span>
             </div>
           ))}
-          {costs && <p>账本（后端落库）：草稿 {costs.totals.draft_480p} credits · 成片 {costs.totals.final_720p} credits · 合计 {costs.totals.grand_total} credits</p>}
+          {costs && <p>账本（后端落库）：草稿 {costs.totals.draft_480p} credits · 成片 {costs.totals.final_720p} credits · 合计 {costs.totals.grand_total} credits
+            · 废片率 {costs.waste_rate != null ? `${Math.round(costs.waste_rate * 100)}%（失败 ${costs.attempts.failed}/${costs.attempts.total} 次）` : "-"}
+            · 成品分钟成本（含废片） {costs.cost_per_finished_minute_incl_waste ?? "暂无成片"}</p>}
         </section>
       )}
     </main>
