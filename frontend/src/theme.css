@@ -1,0 +1,385 @@
+/* ============================================================
+   ai-short-drama 工作台 · banxian 风格主题层（v1：首页）
+   基准：banxianai.top —— 浅灰蓝底 / 紫罗兰 #6C5AF1 / 白卡大圆角 /
+   柔和大阴影 / kicker + 大标题强层级 / 克制动效
+   本文件只管呈现，不承载任何功能逻辑。
+   ============================================================ */
+:root {
+  /* —— 色板 —— */
+  --bx-bg: #f8f9fc;              /* 页面底：浅灰蓝 */
+  --bx-bg-deep: #eef0f8;         /* 底色渐变收尾 */
+  --bx-surface: #ffffff;         /* 卡片面 */
+  --bx-ink: #171a26;             /* 主文字 */
+  --bx-ink-2: #4a5064;           /* 次文字 */
+  --bx-muted: #8a90a6;           /* 弱文字 */
+  --bx-line: #e6e8f2;            /* 描边 */
+  --bx-violet: #6c5af1;          /* 主色 紫罗兰 */
+  --bx-violet-dark: #5847d6;     /* 主色 按下/渐变深端 */
+  --bx-violet-soft: #efedfd;     /* 主色 浅底（徽标/步骤） */
+  --bx-amber: #b45309;           /* 警示文字（降级/待审批） */
+  --bx-amber-bg: #fff7e8;
+  --bx-amber-line: #f3ddae;
+  --bx-green: #15803d;           /* 成功 */
+  --bx-green-bg: #e9f9ef;
+  --bx-red: #d92d20;             /* 错误/违规 */
+  --bx-red-bg: #fff1f0;
+
+  /* —— 形状与阴影 —— */
+  --bx-radius: 20px;             /* 卡片大圆角 */
+  --bx-radius-sm: 12px;          /* 输入/小卡 */
+  --bx-radius-pill: 999px;
+  --bx-shadow: 0 12px 32px rgba(38, 32, 92, 0.08), 0 2px 6px rgba(38, 32, 92, 0.04);
+  --bx-shadow-lift: 0 18px 40px rgba(38, 32, 92, 0.13), 0 3px 8px rgba(38, 32, 92, 0.05);
+
+  /* —— 间距节奏 —— */
+  --bx-gap: 20px;
+  --bx-pad: 28px;
+
+  /* —— 动效（克制） —— */
+  --bx-ease: 180ms ease;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: linear-gradient(180deg, var(--bx-bg) 0%, var(--bx-bg-deep) 100%);
+  background-attachment: fixed;
+}
+
+/* —— 页面骨架 —— */
+.bx-page {
+  font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  color: var(--bx-ink);
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 40px 24px 64px;
+}
+
+/* —— Hero：kicker + 大标题 + 副文案（banxian 强层级） —— */
+.bx-hero { margin-bottom: 8px; }
+.bx-kicker {
+  display: inline-block;
+  font-size: 12px; font-weight: 600;
+  letter-spacing: 0.22em; text-transform: uppercase;
+  color: var(--bx-violet);
+  background: var(--bx-violet-soft);
+  border-radius: var(--bx-radius-pill);
+  padding: 5px 14px;
+  margin-bottom: 16px;
+}
+.bx-title {
+  font-size: 40px; line-height: 1.2; font-weight: 800;
+  letter-spacing: -0.01em; margin: 0 0 12px;
+}
+.bx-title small {
+  font-size: 15px; font-weight: 600; color: var(--bx-violet);
+  background: var(--bx-violet-soft); border-radius: var(--bx-radius-pill);
+  padding: 3px 12px; margin-left: 10px; vertical-align: middle;
+  letter-spacing: 0.04em;
+}
+.bx-sub { font-size: 16px; color: var(--bx-ink-2); margin: 0 0 6px; max-width: 640px; }
+.bx-status { font-size: 13px; color: var(--bx-muted); margin: 4px 0 0; }
+.bx-status .warn { color: var(--bx-amber); }
+.bx-error {
+  background: var(--bx-red-bg); color: var(--bx-red);
+  border: 1px solid #f5c6c2; border-radius: var(--bx-radius-sm);
+  padding: 10px 14px; font-size: 14px;
+}
+
+/* —— 流水线步骤条（编号步骤，借 banxian 01–04 手法） —— */
+.bx-stepper {
+  display: flex; flex-wrap: wrap; gap: 8px;
+  margin: 22px 0 26px;
+}
+.bx-step {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: var(--bx-surface);
+  border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-pill);
+  padding: 7px 14px 7px 8px;
+  font-size: 13px; color: var(--bx-ink-2);
+  box-shadow: 0 1px 3px rgba(38, 32, 92, 0.04);
+}
+.bx-step-num {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
+  color: var(--bx-violet); background: var(--bx-violet-soft);
+  border-radius: var(--bx-radius-pill); padding: 3px 8px;
+}
+.bx-step-arrow { color: var(--bx-muted); font-size: 12px; align-self: center; }
+
+/* —— 卡片 —— */
+.bx-card {
+  background: var(--bx-surface);
+  border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius);
+  box-shadow: var(--bx-shadow);
+  padding: var(--bx-pad);
+  margin-bottom: var(--bx-gap);
+  transition: box-shadow var(--bx-ease), transform var(--bx-ease);
+}
+.bx-card:hover { box-shadow: var(--bx-shadow-lift); transform: translateY(-2px); }
+.bx-card h2 {
+  font-size: 20px; font-weight: 700; margin: 0 0 6px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.bx-card-kicker {
+  display: block; font-size: 11px; font-weight: 600;
+  letter-spacing: 0.2em; text-transform: uppercase;
+  color: var(--bx-violet); margin-bottom: 8px;
+}
+
+/* —— 表单与按钮 —— */
+.bx-input, .bx-select {
+  padding: 10px 14px;
+  border: 1.5px solid var(--bx-line);
+  border-radius: var(--bx-radius-sm);
+  font-size: 14px; color: var(--bx-ink);
+  background: var(--bx-surface);
+  outline: none;
+  transition: border-color var(--bx-ease), box-shadow var(--bx-ease);
+}
+.bx-input:focus, .bx-select:focus {
+  border-color: var(--bx-violet);
+  box-shadow: 0 0 0 4px var(--bx-violet-soft);
+}
+.bx-btn {
+  padding: 10px 20px; font-size: 14px; font-weight: 600;
+  border-radius: var(--bx-radius-pill);
+  border: 1.5px solid var(--bx-line);
+  background: var(--bx-surface); color: var(--bx-ink);
+  cursor: pointer;
+  transition: all var(--bx-ease);
+}
+.bx-btn:hover { border-color: var(--bx-violet); color: var(--bx-violet); transform: translateY(-1px); }
+.bx-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+.bx-btn-primary {
+  background: linear-gradient(135deg, var(--bx-violet) 0%, var(--bx-violet-dark) 100%);
+  border-color: transparent; color: #fff;
+  box-shadow: 0 8px 20px rgba(108, 90, 241, 0.32);
+}
+.bx-btn-primary:hover { color: #fff; border-color: transparent; box-shadow: 0 12px 26px rgba(108, 90, 241, 0.4); }
+
+/* —— 徽标 —— */
+.bx-badge {
+  display: inline-block; font-size: 12px; font-weight: 600;
+  border-radius: var(--bx-radius-pill); padding: 2px 11px;
+  background: var(--bx-amber-bg); color: var(--bx-amber);
+  border: 1px solid var(--bx-amber-line);
+}
+.bx-badge-violet { background: var(--bx-violet-soft); color: var(--bx-violet-dark); border-color: #d9d3fb; }
+.bx-badge-green { background: var(--bx-green-bg); color: var(--bx-green); border-color: #bfe8cc; }
+
+/* ============================================================
+   v2 扩展：四页组件（角色资产 / 分镜卡 / 任务队列 / 账本统计）
+   + 动效层（页面级 / 组件级 / 业务级，150–300ms，transform/opacity 为主）
+   ============================================================ */
+
+/* —— 短标签 chip（参数颗粒度：9:16 · 720p · credits） —— */
+.bx-chip {
+  display: inline-block; font-size: 12px; font-weight: 600;
+  color: var(--bx-ink-2); background: var(--bx-bg);
+  border: 1px solid var(--bx-line); border-radius: var(--bx-radius-pill);
+  padding: 2px 10px; white-space: nowrap;
+}
+.bx-chip-violet { color: var(--bx-violet-dark); background: var(--bx-violet-soft); border-color: #d9d3fb; }
+
+/* —— 徽标补色：灰（待处理）/ 红（失败）/ 紫罗兰实心（已锁定）/ 描边（未锁定） —— */
+.bx-badge-gray { background: #f1f2f7; color: var(--bx-muted); border-color: var(--bx-line); }
+.bx-badge-red { background: var(--bx-red-bg); color: var(--bx-red); border-color: #f5c6c2; }
+.bx-badge-solid {
+  background: linear-gradient(135deg, var(--bx-violet) 0%, var(--bx-violet-dark) 100%);
+  color: #fff; border-color: transparent;
+  box-shadow: 0 4px 12px rgba(108, 90, 241, 0.3);
+}
+.bx-badge-outline { background: var(--bx-surface); color: var(--bx-muted); border: 1.5px solid var(--bx-line); }
+
+/* —— 角色卡：资产网格 —— */
+.bx-asset-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px; margin-top: 16px;
+}
+.bx-asset-card {
+  background: var(--bx-surface); border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-sm); padding: 16px;
+  transition: box-shadow var(--bx-ease), transform var(--bx-ease), border-color var(--bx-ease);
+}
+.bx-asset-card:hover { box-shadow: var(--bx-shadow-lift); transform: translateY(-2px); border-color: #d9d3fb; }
+.bx-asset-thumb {
+  height: 92px; border-radius: 10px; margin-bottom: 12px;
+  background: linear-gradient(135deg, var(--bx-violet-soft) 0%, var(--bx-bg-deep) 100%);
+  color: var(--bx-violet-dark); display: flex; align-items: center; justify-content: center;
+  font-size: 13px; font-weight: 600; letter-spacing: 0.08em;
+  overflow: hidden; overflow-wrap: anywhere; text-align: center; padding: 8px;
+}
+.bx-asset-name { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bx-asset-meta { font-size: 13px; color: var(--bx-ink-2); margin: 6px 0; }
+.bx-chip-row { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+
+/* —— 分镜卡片流 —— */
+.bx-shot-list { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
+.bx-shot-card {
+  background: var(--bx-surface); border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-sm); padding: 16px 18px;
+  transition: box-shadow var(--bx-ease), transform var(--bx-ease), border-color var(--bx-ease);
+}
+.bx-shot-card:hover { box-shadow: var(--bx-shadow); transform: translateY(-1px); }
+.bx-shot-card.invalid { border-color: #f5c6c2; background: #fffafa; }
+.bx-shot-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.bx-shot-num {
+  font-size: 12px; font-weight: 700; letter-spacing: 0.06em;
+  color: #fff; background: linear-gradient(135deg, var(--bx-violet) 0%, var(--bx-violet-dark) 100%);
+  border-radius: var(--bx-radius-pill); padding: 3px 12px;
+}
+.bx-shot-fields {
+  display: grid; grid-template-columns: 76px 92px 1fr 1.4fr; gap: 10px;
+}
+.bx-shot-fields label { font-size: 12px; color: var(--bx-muted); display: block; }
+.bx-shot-fields .bx-input { width: 100%; margin-top: 4px; padding: 8px 10px; }
+.bx-violation { color: var(--bx-red); font-size: 13px; margin-top: 8px; font-weight: 600; }
+.bx-shot-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+.bx-shot-actions .bx-btn { padding: 7px 16px; font-size: 13px; }
+
+/* —— 任务队列卡 —— */
+.bx-job-list { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
+.bx-job-card {
+  background: var(--bx-surface); border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-sm); padding: 14px 18px;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  transition: box-shadow var(--bx-ease), transform var(--bx-ease);
+}
+.bx-job-card:hover { box-shadow: var(--bx-shadow); transform: translateY(-1px); }
+.bx-job-title { font-weight: 700; font-size: 14px; }
+.bx-job-note { color: var(--bx-muted); font-size: 13px; }
+.bx-job-actions { margin-left: auto; display: flex; gap: 8px; }
+.bx-job-actions .bx-btn { padding: 6px 14px; font-size: 13px; }
+
+/* —— 账本大数字统计卡 —— */
+.bx-stat-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px; margin: 16px 0;
+}
+.bx-stat-card {
+  background: linear-gradient(180deg, var(--bx-surface) 0%, #fcfcfe 100%);
+  border: 1px solid var(--bx-line); border-radius: var(--bx-radius-sm);
+  padding: 18px; transition: box-shadow var(--bx-ease), transform var(--bx-ease);
+}
+.bx-stat-card:hover { box-shadow: var(--bx-shadow-lift); transform: translateY(-2px); }
+.bx-stat-num { font-size: 30px; font-weight: 800; line-height: 1.15; color: var(--bx-ink); letter-spacing: -0.01em; }
+.bx-stat-num em { font-style: normal; font-size: 14px; font-weight: 600; color: var(--bx-muted); margin-left: 4px; }
+.bx-stat-num.violet { color: var(--bx-violet-dark); }
+.bx-stat-num.red { color: var(--bx-red); }
+.bx-stat-label { font-size: 12px; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--bx-muted); margin-bottom: 6px; }
+.bx-stat-sub { font-size: 12px; color: var(--bx-muted); margin-top: 4px; }
+
+/* —— 明细表（账本） —— */
+.bx-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+.bx-table th { text-align: left; color: var(--bx-muted); font-weight: 600; border-bottom: 1.5px solid var(--bx-line); padding: 8px 6px; }
+.bx-table td { border-bottom: 1px solid var(--bx-line); padding: 8px 6px; color: var(--bx-ink-2); }
+.bx-table tbody tr { transition: background var(--bx-ease); }
+.bx-table tbody tr:hover { background: var(--bx-bg); }
+
+/* ============================================================
+   动效层
+   纪律：150–300ms、transform/opacity 为主、克制不闪烁；
+   仅「生成中」骨架/进度为持续动画（业务状态语义，非装饰）。
+   ============================================================ */
+@keyframes bx-fade-up {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes bx-shimmer {
+  from { background-position: -400px 0; }
+  to { background-position: 400px 0; }
+}
+@keyframes bx-flow {
+  from { background-position: 0 0; }
+  to { background-position: 28px 0; }
+}
+@keyframes bx-pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.8); }
+}
+
+/* 页面级：区块入场淡入上移 + 错落 stagger（前 8 个区块递增延迟） */
+.bx-page > * { animation: bx-fade-up 300ms ease backwards; }
+.bx-page > *:nth-child(2) { animation-delay: 40ms; }
+.bx-page > *:nth-child(3) { animation-delay: 80ms; }
+.bx-page > *:nth-child(4) { animation-delay: 120ms; }
+.bx-page > *:nth-child(5) { animation-delay: 160ms; }
+.bx-page > *:nth-child(6) { animation-delay: 200ms; }
+.bx-page > *:nth-child(7) { animation-delay: 240ms; }
+.bx-page > *:nth-child(8) { animation-delay: 280ms; }
+/* 卡内列表入场错落（资产卡 / 分镜卡 / 任务卡 / 统计卡） */
+.bx-asset-grid > *, .bx-shot-list > *, .bx-job-list > *, .bx-stat-grid > * {
+  animation: bx-fade-up 260ms ease backwards;
+}
+.bx-asset-grid > *:nth-child(2), .bx-shot-list > *:nth-child(2),
+.bx-job-list > *:nth-child(2), .bx-stat-grid > *:nth-child(2) { animation-delay: 50ms; }
+.bx-asset-grid > *:nth-child(3), .bx-shot-list > *:nth-child(3),
+.bx-job-list > *:nth-child(3), .bx-stat-grid > *:nth-child(3) { animation-delay: 100ms; }
+.bx-asset-grid > *:nth-child(4), .bx-shot-list > *:nth-child(4),
+.bx-job-list > *:nth-child(4), .bx-stat-grid > *:nth-child(4) { animation-delay: 150ms; }
+.bx-asset-grid > *:nth-child(n+5), .bx-shot-list > *:nth-child(n+5),
+.bx-job-list > *:nth-child(n+5), .bx-stat-grid > *:nth-child(n+5) { animation-delay: 200ms; }
+
+/* 首页步骤条：进度流光（渐变扫过步骤编号底）+ 当前阶段呼吸点 */
+.bx-step-num {
+  background-image: linear-gradient(110deg, var(--bx-violet-soft) 30%, #ffffff 50%, var(--bx-violet-soft) 70%);
+  background-size: 200% 100%;
+  animation: bx-shimmer 2.8s linear infinite;
+}
+.bx-step.active {
+  border-color: var(--bx-violet); color: var(--bx-violet-dark); font-weight: 600;
+  box-shadow: 0 6px 16px rgba(108, 90, 241, 0.18);
+}
+.bx-step.active .bx-step-num { background: var(--bx-violet); color: #fff; animation: none; }
+.bx-step-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--bx-violet); animation: bx-pulse-dot 1.6s ease infinite;
+}
+
+/* 组件级：按钮按下反馈、输入/标签切换过渡 */
+.bx-btn:active { transform: translateY(0) scale(0.98); }
+.bx-btn-primary:active { transform: translateY(0) scale(0.98); }
+.bx-badge, .bx-chip { transition: background var(--bx-ease), color var(--bx-ease), border-color var(--bx-ease); }
+
+/* 业务级：生成中任务——进度条流光 + 骨架闪光占位 */
+.bx-progress {
+  height: 6px; border-radius: var(--bx-radius-pill);
+  background: var(--bx-bg-deep); overflow: hidden; margin-top: 10px; width: 100%;
+}
+.bx-progress-bar {
+  height: 100%; width: 45%; border-radius: var(--bx-radius-pill);
+  background-image: linear-gradient(90deg, var(--bx-violet) 0%, var(--bx-violet-dark) 55%, var(--bx-violet) 100%);
+  background-size: 28px 100%;
+  animation: bx-flow 700ms linear infinite, bx-progress-slide 1.8s ease-in-out infinite;
+}
+@keyframes bx-progress-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(240%); }
+}
+.bx-job-card.running { border-color: #d9d3fb; }
+.bx-skeleton {
+  border-radius: 8px; min-height: 14px;
+  background: linear-gradient(90deg, var(--bx-bg-deep) 25%, #f7f8fc 50%, var(--bx-bg-deep) 75%);
+  background-size: 800px 100%;
+  animation: bx-shimmer 1.4s linear infinite;
+}
+.bx-shot-card.generating { border-color: #d9d3fb; }
+.bx-shot-card.generating .bx-shot-thumb {
+  height: 64px; border-radius: 8px; margin-bottom: 10px;
+  background: linear-gradient(90deg, var(--bx-violet-soft) 25%, #f7f5ff 50%, var(--bx-violet-soft) 75%);
+  background-size: 800px 100%;
+  animation: bx-shimmer 1.4s linear infinite;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--bx-violet-dark); font-size: 13px; font-weight: 600;
+}
+
+/* 减少动态偏好：关掉全部动效 */
+@media (prefers-reduced-motion: reduce) {
+  .bx-page > *, .bx-asset-grid > *, .bx-shot-list > *, .bx-job-list > *, .bx-stat-grid > *,
+  .bx-step-num, .bx-progress-bar, .bx-skeleton, .bx-shot-card.generating .bx-shot-thumb, .bx-step-dot {
+    animation: none !important;
+  }
+  .bx-card, .bx-btn, .bx-asset-card, .bx-shot-card, .bx-job-card, .bx-stat-card { transition: none !important; }
+}

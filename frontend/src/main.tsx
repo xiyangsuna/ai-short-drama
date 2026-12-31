@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useState} from "react";
 import {createRoot} from "react-dom/client";
+import "./theme.css";
 
 // 与后端 app/storyboard.py 的 RATES 保持一致（本地预估费率，非真实报价）
 const RATES: Record<string, {resolution: string; credits_per_sec: number}> = {
@@ -33,6 +34,20 @@ function validateShot(s: any): string[] {
   if (hits.length !== 1) v.push("只允许1个运镜");
   return v;
 }
+
+// 任务状态徽标分色：pending 灰 / approved 紫 / completed 绿 / failed 红
+function jobBadge(status: string): {cls: string; label: string} {
+  switch (status) {
+    case "completed": return {cls: "bx-badge bx-badge-green", label: "已完成"};
+    case "failed": return {cls: "bx-badge bx-badge-red", label: "失败"};
+    case "rejected": return {cls: "bx-badge bx-badge-red", label: "已拒绝"};
+    case "approved": return {cls: "bx-badge bx-badge-violet", label: "已批准 · 待生成"};
+    case "awaiting_agent": return {cls: "bx-badge bx-badge-violet", label: "生成中"};
+    case "pending_approval": return {cls: "bx-badge bx-badge-gray", label: "待审批"};
+    default: return {cls: "bx-badge bx-badge-gray", label: status};
+  }
+}
+const RUNNING_STATUSES = ["approved", "awaiting_agent"];
 
 const box: React.CSSProperties = {
   border: "1px solid #e3e6ea", borderRadius: 12, padding: 16, marginBottom: 16, background: "#fff",
@@ -191,31 +206,55 @@ function App() {
     return {duration, draft, final};
   }, [shots]);
 
-  return (
-    <main style={{fontFamily: "system-ui", background: "#fff", color: "#111", padding: 24, maxWidth: 1080, margin: "0 auto"}}>
-      <h1>AI短剧 · 短视频 · 漫剧工坊 <small style={{color: "#888"}}>v0.2 工作台</small></h1>
-      <p>流水线：{STEPS.join(" → ")} · 成片口径 720x1280 竖屏</p>
-      <p>后端：{health ? `ok · engine=${health.engine} · video=${health.video_provider} · db=${health.db}` : "未连接"}
-        {health && health.engine === "rule" && <span style={{color: "#b45309"}}>（rule 为模板降级，非真实 LLM）</span>}
-      </p>
-      {error && <p style={{color: "#c00"}}>错误：{error}</p>}
+  const runningShotIds = useMemo(
+    () => new Set(jobs.filter(j => RUNNING_STATUSES.includes(j.status)).map(j => j.shot_id)),
+    [jobs],
+  );
 
-      <section style={box}>
+  return (
+    <main className="bx-page">
+      <header className="bx-hero">
+        <span className="bx-kicker">AI Short Drama Studio</span>
+        <h1 className="bx-title">AI短剧 · 短视频 · 漫剧工坊<small>v0.2 工作台</small></h1>
+        <p className="bx-sub">从选题到成片的一条流水线，角色、分镜、成本全程可见。成片口径 720x1280 竖屏。</p>
+        <p className="bx-status">后端：{health ? `ok · engine=${health.engine} · video=${health.video_provider} · db=${health.db}` : "未连接"}
+          {health && health.engine === "rule" && <span className="warn">（rule 为模板降级，非真实 LLM）</span>}
+        </p>
+        {error && <p className="bx-error">错误：{error}</p>}
+      </header>
+
+      <nav className="bx-stepper" aria-label="生产流水线">
+        {STEPS.map((s, i) => {
+          const activeIdx = !projectId ? 0 : shots.length ? 3 : characters.length ? 2 : script ? 1 : 0;
+          return (
+            <React.Fragment key={s}>
+              <span className={i === activeIdx ? "bx-step active" : "bx-step"}>
+                <span className="bx-step-num">{String(i + 1).padStart(2, "0")}</span>{s}
+                {i === activeIdx && <span className="bx-step-dot" />}
+              </span>
+              {i < STEPS.length - 1 && <span className="bx-step-arrow">→</span>}
+            </React.Fragment>
+          );
+        })}
+      </nav>
+
+      <section className="bx-card">
+        <span className="bx-card-kicker">Projects</span>
         <h2>项目</h2>
-        <div style={{display: "flex", gap: 8, flexWrap: "wrap"}}>
-          <input value={newTitle} onChange={e => setNewTitle(e.target.value)} style={{padding: 6, width: 260}} />
-          <input value={newGenre} onChange={e => setNewGenre(e.target.value)} style={{padding: 6, width: 120}} />
-          <button style={btn} onClick={createProject}>新建项目</button>
-          <select value={projectId ?? ""} onChange={e => setProjectId(Number(e.target.value) || null)} style={{padding: 6}}>
+        <div style={{display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginTop: 12}}>
+          <input className="bx-input" value={newTitle} onChange={e => setNewTitle(e.target.value)} style={{width: 260}} />
+          <input className="bx-input" value={newGenre} onChange={e => setNewGenre(e.target.value)} style={{width: 120}} />
+          <button className="bx-btn bx-btn-primary" onClick={createProject}>新建项目</button>
+          <select className="bx-select" value={projectId ?? ""} onChange={e => setProjectId(Number(e.target.value) || null)}>
             <option value="">选择已有项目</option>
             {projects.map(p => <option key={p.id} value={p.id}>#{p.id} {p.title}（{p.genre}）</option>)}
           </select>
-          <button style={btn} onClick={genScript} disabled={!projectId}>生成剧本+分镜</button>
+          <button className="bx-btn" onClick={genScript} disabled={!projectId}>生成剧本+分镜</button>
         </div>
         {currentProject && <p style={{fontSize: 14}}>生产阶段：<b>{currentProject.production_stage === "full" ? "全量生产（full）" : "样片先行（sample，仅前3集可建生成任务）"}</b>
-          <button style={{...btn, marginLeft: 8}} onClick={() => switchStage(currentProject.production_stage === "full" ? "sample" : "full")}>
+          <button className="bx-btn" style={{marginLeft: 8, padding: "6px 14px"}} onClick={() => switchStage(currentProject.production_stage === "full" ? "sample" : "full")}>
             切换为{currentProject.production_stage === "full" ? "样片" : "全量"}</button>
-          <button style={{...btn, marginLeft: 8}} onClick={exportEpisode}>导出整集（第1集，含分发包）</button>
+          <button className="bx-btn" style={{marginLeft: 8, padding: "6px 14px"}} onClick={exportEpisode}>导出整集（第1集，含分发包）</button>
         </p>}
         {exportInfo && <p style={{fontSize: 14}}>已导出：{exportInfo.export.file_path} · 时长 {exportInfo.probe.duration_sec}s · {exportInfo.probe.width}x{exportInfo.probe.height} · 配音 {exportInfo.export.audio_engine}
           {exportInfo.export.test_material_reuse && <span style={{color: "#b45309"}}>（含测试素材复用标注）</span>}
@@ -224,31 +263,48 @@ function App() {
       </section>
 
       {projectId && (
-        <section style={box}>
+        <section className="bx-card">
+          <span className="bx-card-kicker">Characters</span>
           <h2>角色卡（锁定后描述自动注入每镜提示词）</h2>
-          <div style={{display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, marginBottom: 8}}>
+          <div style={{display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, margin: "14px 0 10px"}}>
             {(["name", "appearance", "costume", "voice", "reference_image", "seed"] as const).map(f => (
-              <label key={f} style={{fontSize: 12}}>{f}
-                <input style={input} value={charForm[f]} onChange={e => setCharForm({...charForm, [f]: e.target.value})} />
+              <label key={f} style={{fontSize: 12, color: "var(--bx-muted)"}}>{f}
+                <input className="bx-input" style={{width: "100%", marginTop: 4}} value={charForm[f]} onChange={e => setCharForm({...charForm, [f]: e.target.value})} />
               </label>
             ))}
           </div>
-          <button style={btn} onClick={addCharacter}>添加角色卡</button>
-          {characters.map(c => (
-            <div key={c.id} style={{marginTop: 10, fontSize: 14}}>
-              <b>{c.name}</b> v{c.version} · {c.appearance} · {c.costume} · 音色 {c.voice || "-"}
-              {c.seed != null && <> · seed={c.seed}</>} {c.reference_image && <>· 参考图 {c.reference_image}</>}
-              <button style={{...btn, marginLeft: 8}} onClick={() => toggleLock(c)}>{c.locked ? "已锁定（点击解锁）" : "未锁定（点击锁定）"}</button>
+          <button className="bx-btn bx-btn-primary" onClick={addCharacter}>添加角色卡</button>
+          {characters.length > 0 && (
+            <div className="bx-asset-grid">
+              {characters.map(c => (
+                <article key={c.id} className="bx-asset-card">
+                  <div className="bx-asset-thumb">{c.reference_image ? c.reference_image : "参考图待上传"}</div>
+                  <div className="bx-asset-name">{c.name}
+                    {c.locked
+                      ? <span className="bx-badge bx-badge-solid">已锁定</span>
+                      : <span className="bx-badge bx-badge-outline">未锁定</span>}
+                  </div>
+                  <p className="bx-asset-meta">{c.appearance} · {c.costume}</p>
+                  <p className="bx-asset-meta">音色 {c.voice || "-"}</p>
+                  <div className="bx-chip-row">
+                    <span className="bx-chip">v{c.version}</span>
+                    {c.seed != null && <span className="bx-chip bx-chip-violet">seed {c.seed}</span>}
+                    {c.reference_image && <span className="bx-chip">参考图已挂载</span>}
+                  </div>
+                  <button className="bx-btn" style={{padding: "6px 14px", fontSize: 13}} onClick={() => toggleLock(c)}>{c.locked ? "已锁定（点击解锁）" : "未锁定（点击锁定）"}</button>
+                </article>
+              ))}
             </div>
-          ))}
-          {characters.length === 0 && <p style={{color: "#888"}}>暂无角色卡。未锁定的角色卡不会注入分镜。</p>}
+          )}
+          {characters.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无角色卡。未锁定的角色卡不会注入分镜。</p>}
         </section>
       )}
 
       {script && (
-        <section style={box}>
-          <h2>剧本 <span style={{background: "#fff4e5", border: "1px solid #f5d9a8", borderRadius: 999, padding: "1px 10px", fontSize: 12}}>engine={script.engine} · AI生成</span></h2>
-          {script.note && <p style={{color: "#b45309"}}>{script.note}</p>}
+        <section className="bx-card">
+          <span className="bx-card-kicker">Script</span>
+          <h2>剧本 <span className="bx-badge">engine={script.engine} · AI生成</span></h2>
+          {script.note && <p style={{color: "var(--bx-amber)"}}>{script.note}</p>}
           {script.episodes.map((e: any) => (
             <div key={e.episode} style={{marginBottom: 8}}>
               <b>第{e.episode}集</b> 钩子：{e.hook}｜冲突：{e.conflict}｜反转：{e.twist}｜结尾钩子：{e.ending_hook}
@@ -258,57 +314,143 @@ function App() {
       )}
 
       {shots.length > 0 && (
-        <section style={box}>
+        <section className="bx-card">
+          <span className="bx-card-kicker">Storyboard</span>
           <h2>分镜表（行内可编辑，违规标红）</h2>
-          <p>总时长 {totals.duration}s · 预计成本 草稿480p {totals.draft} credits / 成片720p {totals.final} credits（本地预估费率）</p>
-          <table style={{width: "100%", borderCollapse: "collapse", fontSize: 13}}>
-            <thead><tr>{["镜", "时长s", "景别", "运镜", "动作", "台词", "衔接", "操作"].map(h => <th key={h} style={{textAlign: "left", borderBottom: "1px solid #ddd", padding: 4}}>{h}</th>)}</tr></thead>
-            <tbody>
-              {shots.map(s => {
-                const v = validateShot(s);
-                return (
-                  <tr key={s.id ?? s.shot} style={{background: v.length ? "#fff1f1" : undefined}}>
-                    <td style={{padding: 4}}>{s.shot}</td>
-                    <td><input style={{width: 52}} type="number" value={s.duration_sec}
-                      onChange={e => setShots(prev => prev.map(x => x === s ? {...x, duration_sec: e.target.value} : x))} /></td>
-                    <td style={{padding: 4}}>{s.scale}</td>
-                    <td><input style={{width: 64}} value={s.camera}
-                      onChange={e => setShots(prev => prev.map(x => x === s ? {...x, camera: e.target.value} : x))} /></td>
-                    <td><input style={{width: 130}} value={s.action}
-                      onChange={e => setShots(prev => prev.map(x => x === s ? {...x, action: e.target.value} : x))} /></td>
-                    <td><input style={{width: 170}} value={s.dialogue}
-                      onChange={e => setShots(prev => prev.map(x => x === s ? {...x, dialogue: e.target.value} : x))} />
-                      {v.length > 0 && <div style={{color: "#c00"}}>{v.join("；")}</div>}</td>
-                    <td style={{padding: 4}}>{s.tail_frame_ref ? `尾帧→${s.tail_frame_ref}` : "-"}</td>
-                    <td style={{whiteSpace: "nowrap"}}>
-                      <button style={btn} onClick={() => saveShot(s)}>保存</button>
-                      <button style={btn} onClick={() => createJob(s)}>生成本镜 · 预估 {Math.round(Number(s.duration_sec || 0) * RATES.draft_480p.credits_per_sec)} credits</button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <p style={{color: "var(--bx-ink-2)"}}>总时长 {totals.duration}s · 预计成本 草稿480p {totals.draft} credits / 成片720p {totals.final} credits（本地预估费率）</p>
+          <div className="bx-shot-list">
+            {shots.map(s => {
+              const v = validateShot(s);
+              const generating = s.id != null && runningShotIds.has(s.id);
+              return (
+                <article key={s.id ?? s.shot} className={`bx-shot-card${v.length ? " invalid" : ""}${generating ? " generating" : ""}`}>
+                  <div className="bx-shot-head">
+                    <span className="bx-shot-num">镜 {s.shot}</span>
+                    <span className="bx-chip">9:16 竖屏</span>
+                    <span className="bx-chip">{s.resolution || "720x1280"}</span>
+                    <span className="bx-chip">{s.scale}</span>
+                    <span className="bx-chip bx-chip-violet">草稿预估 {Math.round(Number(s.duration_sec || 0) * RATES.draft_480p.credits_per_sec)} credits</span>
+                    <span className="bx-chip">{s.tail_frame_ref ? `尾帧→${s.tail_frame_ref}` : "无尾帧衔接"}</span>
+                    {generating && <span className="bx-badge bx-badge-violet">生成中</span>}
+                  </div>
+                  {generating && <div className="bx-shot-thumb">本镜生成中 · 骨架占位</div>}
+                  <div className="bx-shot-fields">
+                    <label>时长s
+                      <input className="bx-input" type="number" value={s.duration_sec}
+                        onChange={e => setShots(prev => prev.map(x => x === s ? {...x, duration_sec: e.target.value} : x))} />
+                    </label>
+                    <label>运镜
+                      <input className="bx-input" value={s.camera}
+                        onChange={e => setShots(prev => prev.map(x => x === s ? {...x, camera: e.target.value} : x))} />
+                    </label>
+                    <label>动作
+                      <input className="bx-input" value={s.action}
+                        onChange={e => setShots(prev => prev.map(x => x === s ? {...x, action: e.target.value} : x))} />
+                    </label>
+                    <label>台词
+                      <input className="bx-input" value={s.dialogue}
+                        onChange={e => setShots(prev => prev.map(x => x === s ? {...x, dialogue: e.target.value} : x))} />
+                    </label>
+                  </div>
+                  {s.prompt && <p style={{fontSize: 12, color: "var(--bx-muted)", margin: "10px 0 0"}}>提示词：{s.prompt}</p>}
+                  {v.length > 0 && <div className="bx-violation">{v.join("；")}</div>}
+                  <div className="bx-shot-actions">
+                    <button className="bx-btn" onClick={() => saveShot(s)}>保存</button>
+                    <button className="bx-btn bx-btn-primary" onClick={() => createJob(s)}>生成本镜 · 预估 {Math.round(Number(s.duration_sec || 0) * RATES.draft_480p.credits_per_sec)} credits</button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         </section>
       )}
 
       {projectId && (
-        <section style={box}>
+        <section className="bx-card">
+          <span className="bx-card-kicker">Jobs & Costs</span>
           <h2>任务与成本</h2>
-          {jobs.length === 0 && <p style={{color: "#888"}}>暂无生成任务。在分镜表点「建任务」创建。</p>}
-          {jobs.map(j => (
-            <div key={j.id} style={{fontSize: 14, marginBottom: 6}}>
-              任务#{j.id} 镜{j.shot_id ?? "-"} · {j.tier} · provider={j.provider} · 状态 {j.status} · 审批 {j.approval}{j.unit_estimate != null && <> · 预估 {j.unit_estimate} credits</>}
-              {j.status === "pending_approval" && <>
-                <button style={{...btn, marginLeft: 8}} onClick={() => approveJob(j, true)}>批准</button>
-                <button style={btn} onClick={() => approveJob(j, false)}>拒绝</button>
-              </>}
-              <span style={{color: "#888"}}> {j.note}</span>
+          {costs && (
+            <>
+              <div className="bx-stat-grid">
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">总成本 Total</div>
+                  <div className="bx-stat-num violet">{costs.totals.grand_total}<em>credits</em></div>
+                  <div className="bx-stat-sub">账本（后端落库）合计</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">草稿 480p</div>
+                  <div className="bx-stat-num">{costs.totals.draft_480p}<em>credits</em></div>
+                  <div className="bx-stat-sub">草稿档预估</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">成片 720p</div>
+                  <div className="bx-stat-num">{costs.totals.final_720p}<em>credits</em></div>
+                  <div className="bx-stat-sub">成片档预估</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">废片率 Waste</div>
+                  <div className="bx-stat-num red">{costs.waste_rate != null ? `${Math.round(costs.waste_rate * 100)}%` : "-"}</div>
+                  <div className="bx-stat-sub">{costs.waste_rate != null ? `失败 ${costs.attempts.failed}/${costs.attempts.total} 次` : ""}</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">成品分钟成本 / Min</div>
+                  <div className="bx-stat-num">{costs.cost_per_finished_minute_incl_waste ?? "暂无成片"}</div>
+                  <div className="bx-stat-sub">含废片摊销</div>
+                </div>
+              </div>
+            </>
+          )}
+          {jobs.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无生成任务。在分镜表点「建任务」创建。</p>}
+          {jobs.length > 0 && (
+            <div className="bx-job-list">
+              {jobs.map(j => {
+                const badge = jobBadge(j.status);
+                const running = RUNNING_STATUSES.includes(j.status);
+                return (
+                  <div key={j.id} className={`bx-job-card${running ? " running" : ""}`} style={{flexDirection: "column", alignItems: "stretch"}}>
+                    <div style={{display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap"}}>
+                      <span className="bx-job-title">任务#{j.id} 镜{j.shot_id ?? "-"}</span>
+                      <span className={badge.cls}>{badge.label}</span>
+                      <span className="bx-chip">{j.tier}</span>
+                      <span className="bx-chip">provider={j.provider}</span>
+                      <span style={{fontSize: 13, color: "var(--bx-ink-2)"}}>状态 {j.status} · 审批 {j.approval}{j.unit_estimate != null && <> · 预估 {j.unit_estimate} credits</>}</span>
+                      {j.status === "pending_approval" && (
+                        <span className="bx-job-actions">
+                          <button className="bx-btn bx-btn-primary" onClick={() => approveJob(j, true)}>批准</button>
+                          <button className="bx-btn" onClick={() => approveJob(j, false)}>拒绝</button>
+                        </span>
+                      )}
+                    </div>
+                    {j.note && <div className="bx-job-note">{j.note}</div>}
+                    {running && (
+                      <>
+                        <div className="bx-progress"><div className="bx-progress-bar" /></div>
+                        <div className="bx-skeleton" style={{width: "62%"}} />
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          ))}
-          {costs && <p>账本（后端落库）：草稿 {costs.totals.draft_480p} credits · 成片 {costs.totals.final_720p} credits · 合计 {costs.totals.grand_total} credits
-            · 废片率 {costs.waste_rate != null ? `${Math.round(costs.waste_rate * 100)}%（失败 ${costs.attempts.failed}/${costs.attempts.total} 次）` : "-"}
-            · 成品分钟成本（含废片） {costs.cost_per_finished_minute_incl_waste ?? "暂无成片"}</p>}
+          )}
+          {costs && costs.items && costs.items.length > 0 && (
+            <table className="bx-table">
+              <thead><tr><th>账本明细</th><th>模型</th><th>档位</th><th>分辨率</th><th>时长s</th><th>预估 credits</th></tr></thead>
+              <tbody>
+                {costs.items.map((it: any) => (
+                  <tr key={it.id}>
+                    <td>#{it.id} · 镜{it.shot_id ?? "-"}</td>
+                    <td>{it.model}</td>
+                    <td>{it.tier}</td>
+                    <td>{it.resolution}</td>
+                    <td>{it.duration_sec}</td>
+                    <td>{it.estimated_credits}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {costs && <p style={{fontSize: 12, color: "var(--bx-muted)"}}>{costs.note}</p>}
         </section>
       )}
     </main>
