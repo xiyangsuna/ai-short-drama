@@ -132,6 +132,18 @@ CREATE TABLE IF NOT EXISTS stage_history (
     note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS distribution_stats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    episode INTEGER,
+    platform TEXT NOT NULL DEFAULT '',
+    stat_date TEXT NOT NULL DEFAULT '',
+    plays INTEGER NOT NULL DEFAULT 0,
+    revenue REAL NOT NULL DEFAULT 0,
+    ad_cost REAL NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cost_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -680,6 +692,44 @@ def get_export(export_id: int) -> Optional[dict]:
     with connect() as conn:
         row = conn.execute("SELECT * FROM exports WHERE id = ?", (export_id,)).fetchone()
     return _export_out(row) if row else None
+
+
+# ---------- distribution stats（G16 分发数据人工回填，非自动抓取） ----------
+
+def create_distribution_stat(data: dict, source: str = "manual") -> dict:
+    """录入一条分发数据。source 固定为 manual / csv_import，标注录入方式。"""
+    if source not in ("manual", "csv_import"):
+        raise ValueError("source 只能是 manual 或 csv_import")
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO distribution_stats (project_id, episode, platform, stat_date,"
+            " plays, revenue, ad_cost, source, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (data["project_id"], data.get("episode"), data.get("platform", ""),
+             data.get("stat_date", ""), int(data.get("plays", 0)),
+             float(data.get("revenue", 0)), float(data.get("ad_cost", 0)),
+             source, _now()))
+        return _row(conn.execute(
+            "SELECT * FROM distribution_stats WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def list_distribution_stats(project_id: int) -> list[dict]:
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM distribution_stats WHERE project_id = ? ORDER BY id",
+            (project_id,)).fetchall()]
+
+
+def get_distribution_stat(stat_id: int) -> Optional[dict]:
+    with connect() as conn:
+        return _row(conn.execute(
+            "SELECT * FROM distribution_stats WHERE id = ?", (stat_id,)).fetchone())
+
+
+def delete_distribution_stat(stat_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM distribution_stats WHERE id = ?", (stat_id,))
+        return cur.rowcount > 0
 
 
 def list_costs(project_id: int) -> list[dict]:

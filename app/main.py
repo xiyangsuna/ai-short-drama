@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
 
@@ -1045,6 +1048,166 @@ def _build_distribution(project, episode, shots, export_record, probe_result,
         "meta": metadata})
     return {"export_id": record["id"], "dir": str(dist_dir),
             "metadata": metadata, "metadata_file": str(meta_path)}
+
+
+# ---------- G16：分发数据回填与 ROI（人工录入 / CSV 导入，非自动抓取） ----------
+
+DATA_ORIGIN = "manual_backfill"
+COST_COMPARISON_NOTE = (
+    "生产成本为 credits 预估口径，与货币收入不可直接相减，仅并列展示；"
+    "ROI 只用货币收入与投放成本计算：ROI = (revenue - ad_cost) / ad_cost")
+
+
+class DistributionStatIn(BaseModel):
+    project_id: int
+    episode: Optional[int] = Field(default=None, ge=1)  # 空 = 全剧汇总行
+    platform: str
+    stat_date: str  # YYYY-MM-DD
+    plays: int = Field(default=0, ge=0)
+    revenue: float = Field(default=0, ge=0)
+    ad_cost: float = Field(default=0, ge=0)
+
+
+def _validate_stat_date(value: str) -> str:
+    try:
+        return datetime.strptime((value or "").strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
+    except (ValueError, AttributeError):
+        raise HTTPException(400, f"stat_date 须为 YYYY-MM-DD 日期，收到：{value!r}")
+
+
+def _distribution_summary(project_id: int) -> dict:
+    items = db.list_distribution_stats(project_id)
+    total_plays = sum(int(i["plays"]) for i in items)
+    total_revenue = round(sum(float(i["revenue"]) for i in items), 2)
+    total_ad_cost = round(sum(float(i["ad_cost"]) for i in items), 2)
+    roi = (round((total_revenue - total_ad_cost) / total_ad_cost, 4)
+           if total_ad_cost > 0 else None)
+    # 按剧集分组小计（episode=None 表示全剧行，单独一组）
+    groups: dict = {}
+    for i in items:
+        g = groups.setdefault(i["episode"], {
+            "episode": i["episode"], "count": 0, "total_plays": 0,
+            "total_revenue": 0.0, "total_ad_cost": 0.0})
+        g["count"] += 1
+        g["total_plays"] += int(i["plays"])
+        g["total_revenue"] = round(g["total_revenue"] + float(i["revenue"]), 2)
+        g["total_ad_cost"] = round(g["total_ad_cost"] + float(i["ad_cost"]), 2)
+    by_episode = []
+    for ep in sorted(groups, key=lambda e: (e is None, e or 0)):
+        g = groups[ep]
+        g["roi"] = (round((g["total_revenue"] - g["total_ad_cost"]) / g["total_ad_cost"], 4)
+                    if g["total_ad_cost"] > 0 else None)
+        by_episode.append(g)
+    # 生产成本对照：与 GET /api/costs 同口径（账本 estimated_credits 预估总额）
+    cost_credits = round(sum(float(c["estimated_credits"])
+                             for c in db.list_costs(project_id)), 2)
+    return {
+        "project_id": project_id,
+        "data_origin": DATA_ORIGIN,
+        "total_plays": total_plays,
+        "total_revenue": total_revenue,
+        "total_ad_cost": total_ad_cost,
+        "roi": roi,
+        "roi_note": ("ROI = (收入 - 投放成本) / 投放成本" if roi is not None else
+                     "暂无投放成本（ad_cost 为 0），ROI 无法计算，不编造数值"),
+        "by_episode": by_episode,
+        "cost_credits": cost_credits,
+        "cost_note": COST_COMPARISON_NOTE,
+        "note": "数据为人工回填（manual_backfill），非平台自动抓取；" + COST_COMPARISON_NOTE,
+    }
+
+
+@app.post("/api/distribution-stats")
+def create_distribution_stat(body: DistributionStatIn):
+    if db.get_project(body.project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    if not body.platform.strip():
+        raise HTTPException(400, "platform 不能为空")
+    data = body.model_dump()
+    data["platform"] = body.platform.strip()
+    data["stat_date"] = _validate_stat_date(body.stat_date)
+    row = db.create_distribution_stat(data, source="manual")
+    return {**row, "data_origin": DATA_ORIGIN}
+
+
+@app.get("/api/distribution-stats")
+def list_distribution_stats(project_id: int):
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    items = [{**i, "data_origin": DATA_ORIGIN}
+             for i in db.list_distribution_stats(project_id)]
+    return {"project_id": project_id, "items": items, "total": len(items),
+            "data_origin": DATA_ORIGIN,
+            "summary": _distribution_summary(project_id)}
+
+
+@app.get("/api/distribution-stats/summary")
+def distribution_summary(project_id: int):
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    return _distribution_summary(project_id)
+
+
+@app.post("/api/distribution-stats/import")
+async def import_distribution_stats(project_id: int, request: Request):
+    """CSV 导入：原始 body 为 text/csv（不用 multipart）。
+
+    格式：首行表头 platform,episode,stat_date,plays,revenue,ad_cost
+    episode 可空（=全剧）；逐行校验，坏行计入 skipped 明细，不静默吞。
+    """
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    body_bytes = await request.body()
+    try:
+        raw = body_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "CSV body 须为 UTF-8 文本")
+    if not raw.strip():
+        raise HTTPException(400, "CSV body 为空：请以 text/csv 原始 body 提交，"
+                                   "表头 platform,episode,stat_date,plays,revenue,ad_cost")
+    reader = csv.DictReader(io.StringIO(raw))
+    required = ["platform", "episode", "stat_date", "plays", "revenue", "ad_cost"]
+    if reader.fieldnames is None or [f.strip() for f in reader.fieldnames] != required:
+        raise HTTPException(400, f"CSV 表头须为 {','.join(required)}，收到：{reader.fieldnames}")
+    imported, skipped = [], []
+    for lineno, row in enumerate(reader, start=2):
+        raw_row = {k: (v.strip() if isinstance(v, str) else v) for k, v in row.items()}
+        if all(not v for v in raw_row.values()):
+            continue  # 纯空行不计入明细
+        try:
+            platform = raw_row["platform"]
+            if not platform:
+                raise ValueError("platform 不能为空")
+            episode_raw = raw_row["episode"]
+            episode = int(episode_raw) if episode_raw else None
+            if episode is not None and episode < 1:
+                raise ValueError("episode 须 >= 1 或留空")
+            stat_date = datetime.strptime(raw_row["stat_date"], "%Y-%m-%d").strftime("%Y-%m-%d")
+            plays = int(raw_row["plays"]) if raw_row["plays"] else 0
+            revenue = float(raw_row["revenue"]) if raw_row["revenue"] else 0.0
+            ad_cost = float(raw_row["ad_cost"]) if raw_row["ad_cost"] else 0.0
+            if plays < 0 or revenue < 0 or ad_cost < 0:
+                raise ValueError("plays/revenue/ad_cost 不可为负数")
+        except (ValueError, TypeError) as exc:
+            skipped.append({"line": lineno, "reason": str(exc), "raw": raw_row})
+            continue
+        imported.append(db.create_distribution_stat({
+            "project_id": project_id, "episode": episode, "platform": platform,
+            "stat_date": stat_date, "plays": plays, "revenue": revenue,
+            "ad_cost": ad_cost}, source="csv_import"))
+    return {"project_id": project_id, "data_origin": DATA_ORIGIN, "source": "csv_import",
+            "imported": len(imported), "skipped": len(skipped),
+            "imported_items": [{**i, "data_origin": DATA_ORIGIN} for i in imported],
+            "skipped_details": skipped,
+            "summary": _distribution_summary(project_id)}
+
+
+@app.delete("/api/distribution-stats/{stat_id}")
+def delete_distribution_stat(stat_id: int):
+    if db.get_distribution_stat(stat_id) is None:
+        raise HTTPException(404, "分发数据记录不存在")
+    db.delete_distribution_stat(stat_id)
+    return {"deleted": stat_id, "data_origin": DATA_ORIGIN}
 
 
 @app.get("/api/exports")

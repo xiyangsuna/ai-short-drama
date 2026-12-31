@@ -27,6 +27,16 @@ v0.2.0 无 LLM Key 时 engine=rule 模板降级并在响应里标注原因，不
 - Muse 桥接回填实测（2026-12-30）：独立测试库全流程 10 步全 HTTP 200，真实生成文件（5.0 秒 / 720x1280 / H.264）回填后 job 状态 completed、分镜 video_ref 挂载成功，日志见 `bridge-e2e-log.json`。
 - 黄金集 `GET /api/eval`：20/20（剧本结构完整度 + 分镜四项规则 + 720x1280 口径）。
 - 前端：`npm run build`（tsc + vite）本地构建通过。
+## G16 分发数据回填与 ROI（人工录入 / CSV 导入）
+分发数据**不做任何自动抓取**：平台播放/收入/投放成本只能人工录入或 CSV 导入，所有接口返回都带 `data_origin: "manual_backfill"`，每条记录的 `source` 标注录入方式（`manual` / `csv_import`）。这与 `exports` 表（整集导出/分发包的产物记录）无关，不要混用。
+- 表：`distribution_stats`（id、project_id、episode 可空=全剧、platform、stat_date、plays、revenue、ad_cost、source、created_at）。
+- `POST /api/distribution-stats`：人工录入一条（校验项目存在、platform 非空、stat_date 为 YYYY-MM-DD、数值非负，负数由 pydantic 返回 422）。
+- `GET /api/distribution-stats?project_id=`：列表 + 汇总（summary）；`GET /api/distribution-stats/summary?project_id=`：单独汇总。
+- `POST /api/distribution-stats/import?project_id=`：CSV 导入，**原始 body 为 text/csv**（不用 multipart）。格式：首行表头固定 `platform,episode,stat_date,plays,revenue,ad_cost`，episode 可空（=全剧），其余数值可空按 0 计；逐行校验，返回 `imported` / `skipped` 与 `skipped_details`（行号+原因+原始行），坏行不静默吞；表头不符返回 400。
+- `DELETE /api/distribution-stats/{id}`：删除一条，汇总随之更新；不存在返回 404。
+- ROI 口径：`ROI = (revenue - ad_cost) / ad_cost`，只用货币收入与投放成本；`ad_cost` 为 0 时 ROI 返回 `null` 并在 `roi_note` 说明无法计算，不编造。汇总同时给出 `total_plays / total_revenue / total_ad_cost` 与按集分组小计 `by_episode`，并并列生产成本对照 `cost_credits`（与 `GET /api/costs` 同口径的账本预估总额 totals.grand_total）——生产成本为 credits 预估口径，与货币收入不可直接相减，仅并列展示（见返回的 `cost_note`）。
+- 前端：项目页「分发数据（人工回填）」卡含录入表单、CSV 导入入口、可删记录列表与 ROI 卡，卡上明示「人工回填数据，非平台自动抓取」；ROI 为 null 时显示「暂无投放成本，无法计算」。
+
 ## 快速开始
 后端：`python -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/uvicorn app.main:app --port 8000`
 前端：`cd frontend && npm install && npm run dev`（:5173，/api 与 /health 已代理到 :8000）

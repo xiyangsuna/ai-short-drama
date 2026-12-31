@@ -176,6 +176,10 @@ function App() {
   const [shots, setShots] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
   const [costs, setCosts] = useState<any>(null);
+  const [distItems, setDistItems] = useState<any[]>([]);
+  const [distSummary, setDistSummary] = useState<any>(null);
+  const [distForm, setDistForm] = useState({platform: "douyin", episode: "", stat_date: "", plays: "", revenue: "", ad_cost: ""});
+  const [distMsg, setDistMsg] = useState("");
   const [exportInfo, setExportInfo] = useState<any>(null);
   const [projectStatus, setProjectStatus] = useState<any>(null);
   const [error, setError] = useState("");
@@ -195,6 +199,9 @@ function App() {
     setCosts(costData);
     const statusData = await api(`/api/projects/${pid}/status`).catch(() => null);
     setProjectStatus(statusData);
+    const distData = await api(`/api/distribution-stats?project_id=${pid}`).catch(() => null);
+    setDistItems(distData ? distData.items : []);
+    setDistSummary(distData ? distData.summary : null);
   }, []);
 
   useEffect(() => {
@@ -299,6 +306,47 @@ function App() {
         method: "POST", body: JSON.stringify({subtitle_mode: "external", use_tts: true, distribution: true}),
       });
       setExportInfo(data);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function addDistStat() {
+    if (!projectId) return;
+    try {
+      await api("/api/distribution-stats", {
+        method: "POST",
+        body: JSON.stringify({
+          project_id: projectId, platform: distForm.platform,
+          episode: distForm.episode === "" ? null : Number(distForm.episode),
+          stat_date: distForm.stat_date,
+          plays: Number(distForm.plays || 0), revenue: Number(distForm.revenue || 0),
+          ad_cost: Number(distForm.ad_cost || 0),
+        }),
+      });
+      setDistMsg("已录入一条分发数据（人工回填）");
+      await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function deleteDistStat(id: number) {
+    try {
+      await api(`/api/distribution-stats/${id}`, {method: "DELETE"});
+      if (projectId) await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function importDistCsv(file: File) {
+    if (!projectId) return;
+    try {
+      const text = await file.text();
+      const resp = await fetch(`/api/distribution-stats/import?project_id=${projectId}`, {
+        method: "POST", headers: {"Content-Type": "text/csv"}, body: text,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `${resp.status}`);
+      setDistMsg(`CSV 导入完成：成功 ${data.imported} 行，跳过 ${data.skipped} 行` +
+        (data.skipped_details?.length
+          ? `（${data.skipped_details.map((d: any) => `第${d.line}行：${d.reason}`).join("；")}）` : ""));
+      await loadProjectData(projectId);
     } catch (e: any) { setError(e.message); }
   }
 
@@ -601,6 +649,103 @@ function App() {
       )}
 
       <PricingPanel />
+      {projectId && (
+        <section className="bx-card">
+          <span className="bx-card-kicker">Distribution · Manual Backfill</span>
+          <h2>分发数据（人工回填）</h2>
+          <p style={{color: "var(--bx-amber)", fontSize: 14}}>
+            人工回填数据，非平台自动抓取（data_origin: manual_backfill）。请把各平台后台看到的播放/收入/投放成本手工录入或用 CSV 导入，本系统不会自动抓取平台数据。
+          </p>
+          {distSummary && (
+            <>
+              <div className="bx-stat-grid">
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">总播放 Total Plays</div>
+                  <div className="bx-stat-num violet">{distSummary.total_plays}</div>
+                  <div className="bx-stat-sub">人工回填汇总</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">总收入 Revenue</div>
+                  <div className="bx-stat-num">{distSummary.total_revenue}</div>
+                  <div className="bx-stat-sub">货币口径（人工回填）</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">总投放成本 Ad Cost</div>
+                  <div className="bx-stat-num">{distSummary.total_ad_cost}</div>
+                  <div className="bx-stat-sub">货币口径（人工回填）</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">ROI</div>
+                  <div className="bx-stat-num">{distSummary.roi != null ? distSummary.roi : "暂无投放成本，无法计算"}</div>
+                  <div className="bx-stat-sub">{distSummary.roi_note}</div>
+                </div>
+                <div className="bx-stat-card">
+                  <div className="bx-stat-label">生产成本（对照）</div>
+                  <div className="bx-stat-num">{distSummary.cost_credits}<em>credits</em></div>
+                  <div className="bx-stat-sub">账本预估总额，仅并列展示</div>
+                </div>
+              </div>
+              <p style={{fontSize: 12, color: "var(--bx-muted)"}}>{distSummary.cost_note}</p>
+              {distSummary.by_episode?.length > 0 && (
+                <p style={{fontSize: 13}}>按集小计：{distSummary.by_episode.map((g: any) => (
+                  <span key={String(g.episode)} style={{marginRight: 12}}>
+                    {g.episode == null ? "全剧" : `第${g.episode}集`}：播放 {g.total_plays} · 收入 {g.total_revenue} · 投放 {g.total_ad_cost} · ROI {g.roi != null ? g.roi : "无法计算"}
+                  </span>
+                ))}</p>
+              )}
+            </>
+          )}
+          <div style={{display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, margin: "14px 0 10px"}}>
+            <label style={{fontSize: 12, color: "var(--bx-muted)"}}>平台 platform
+              <input className="bx-input" style={{width: "100%", marginTop: 4}} value={distForm.platform} onChange={e => setDistForm({...distForm, platform: e.target.value})} />
+            </label>
+            <label style={{fontSize: 12, color: "var(--bx-muted)"}}>集数 episode（空=全剧）
+              <input className="bx-input" type="number" min="1" style={{width: "100%", marginTop: 4}} value={distForm.episode} onChange={e => setDistForm({...distForm, episode: e.target.value})} />
+            </label>
+            <label style={{fontSize: 12, color: "var(--bx-muted)"}}>日期 stat_date
+              <input className="bx-input" type="date" style={{width: "100%", marginTop: 4}} value={distForm.stat_date} onChange={e => setDistForm({...distForm, stat_date: e.target.value})} />
+            </label>
+            <label style={{fontSize: 12, color: "var(--bx-muted)"}}>播放量 plays
+              <input className="bx-input" type="number" min="0" style={{width: "100%", marginTop: 4}} value={distForm.plays} onChange={e => setDistForm({...distForm, plays: e.target.value})} />
+            </label>
+            <label style={{fontSize: 12, color: "var(--bx-muted)"}}>收入 revenue
+              <input className="bx-input" type="number" min="0" step="0.01" style={{width: "100%", marginTop: 4}} value={distForm.revenue} onChange={e => setDistForm({...distForm, revenue: e.target.value})} />
+            </label>
+            <label style={{fontSize: 12, color: "var(--bx-muted)"}}>投放成本 ad_cost
+              <input className="bx-input" type="number" min="0" step="0.01" style={{width: "100%", marginTop: 4}} value={distForm.ad_cost} onChange={e => setDistForm({...distForm, ad_cost: e.target.value})} />
+            </label>
+          </div>
+          <div style={{display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center"}}>
+            <button className="bx-btn bx-btn-primary" onClick={addDistStat}>录入一条</button>
+            <label className="bx-btn" style={{cursor: "pointer"}}>CSV 导入
+              <input type="file" accept=".csv,text/csv" style={{display: "none"}}
+                onChange={e => { const f = e.target.files?.[0]; if (f) importDistCsv(f); e.target.value = ""; }} />
+            </label>
+            <span style={{fontSize: 12, color: "var(--bx-muted)"}}>CSV 格式（text/csv 原始 body）：表头 platform,episode,stat_date,plays,revenue,ad_cost，episode 可空=全剧；坏行会返回明细，不会静默吞。</span>
+          </div>
+          {distMsg && <p style={{fontSize: 13}}>{distMsg}</p>}
+          {distItems.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无回填记录。</p>}
+          {distItems.length > 0 && (
+            <table className="bx-table">
+              <thead><tr><th>平台</th><th>集数</th><th>日期</th><th>播放</th><th>收入</th><th>投放成本</th><th>来源</th><th>操作</th></tr></thead>
+              <tbody>
+                {distItems.map((it: any) => (
+                  <tr key={it.id}>
+                    <td>{it.platform}</td>
+                    <td>{it.episode == null ? "全剧" : `第${it.episode}集`}</td>
+                    <td>{it.stat_date}</td>
+                    <td>{it.plays}</td>
+                    <td>{it.revenue}</td>
+                    <td>{it.ad_cost}</td>
+                    <td>{it.source === "csv_import" ? "CSV导入" : "人工录入"}</td>
+                    <td><button className="bx-btn" style={{padding: "4px 10px", fontSize: 12}} onClick={() => deleteDistStat(it.id)}>删除</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
     </main>
   );
 }
