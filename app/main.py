@@ -493,6 +493,148 @@ def get_costs(project_id: int):
     }
 
 
+# ---------- G12：阶段进度常驻 + 降级状态 ----------
+
+@app.get("/api/projects/{project_id}/status")
+def get_project_status(project_id: int):
+    """G12：流水线阶段进度与降级状态，全部由真实数据推导，不编造。
+
+    阶段口径：
+    - script：项目已有 episodes 记录
+    - assets：项目已有至少 1 个已锁定（locked）角色
+    - storyboard：项目已有 shots 记录
+    - generation：shots 中 video_ref 非空的镜数 == 总镜数且总镜数 > 0
+    - mastering：项目已有 exports 记录
+    - distribution：本批未开放，仅标注 available=False，不计入 current_stage
+
+    降级口径：
+    - llm：优先取项目 episodes 实际落库的 engine（最近一集），无剧本时取
+      当前环境 current_engine()（有 LLM_API_KEY 为 llm，否则 rule）；
+      engine != "llm" 即降级。
+    - video：取环境变量 VIDEO_PROVIDER（默认 none）；none（仅提示词）或
+      muse（桥接、非直连 provider）均视为降级。
+    - tts：取 mastering.detect_local_tts() 的真实探测结果；无本地真实
+      TTS 引擎即降级（muse 桥接回填不算本地真实 TTS）。
+    """
+    project = db.get_project(project_id)
+    if project is None:
+        raise HTTPException(404, "项目不存在")
+
+    episodes = db.list_episodes(project_id)
+    characters = db.list_characters(project_id)
+    shots = db.list_shots(project_id)
+    exports = db.list_exports(project_id)
+
+    total_shots = len(shots)
+    generated_shots = sum(1 for s in shots if s.get("video_ref"))
+    locked_characters = sum(1 for c in characters if c.get("locked"))
+    percent = round(generated_shots / total_shots * 100, 1) if total_shots else 0.0
+
+    stages = [
+        {"key": "script", "label": "剧本", "done": len(episodes) > 0,
+         "available": True,
+         "detail": {"episodes": len(episodes)}},
+        {"key": "assets", "label": "资产", "done": locked_characters > 0,
+         "available": True,
+         "detail": {"characters": len(characters),
+                    "locked_characters": locked_characters}},
+        {"key": "storyboard", "label": "分镜", "done": total_shots > 0,
+         "available": True,
+         "detail": {"shots": total_shots}},
+        {"key": "generation", "label": "生成",
+         "done": total_shots > 0 and generated_shots == total_shots,
+         "available": True,
+         "detail": {"generated_shots": generated_shots,
+                    "total_shots": total_shots}},
+        {"key": "mastering", "label": "成片", "done": len(exports) > 0,
+         "available": True,
+         "detail": {"exports": len(exports)}},
+        {"key": "distribution", "label": "分发包", "done": False,
+         "available": False,
+         "detail": {"note": "未开放（本批不含分发）"}},
+    ]
+    current_stage = next(
+        (s["key"] for s in stages if s["available"] and not s["done"]),
+        "complete")
+
+    # --- 降级：LLM ---
+    if episodes:
+        llm_engine = episodes[-1].get("engine") or current_engine()
+        llm_source = "episodes"
+    else:
+        llm_engine = current_engine()
+        llm_source = "env"
+    llm_degraded = llm_engine != "llm"
+
+    # --- 降级：视频 provider ---
+    video_provider = os.getenv("VIDEO_PROVIDER", "none")
+    video_degraded = video_provider in ("none", "muse", "")
+
+    # --- 降级：TTS（真实探测） ---
+    local_tts = mastering.detect_local_tts()
+    tts_available = bool(local_tts.get("available"))
+    tts_degraded = not tts_available
+
+    degraded = {
+        "llm": {
+            "engine": llm_engine,
+            "source": llm_source,
+            "configured": bool(os.getenv("LLM_API_KEY")),
+            "degraded": llm_degraded,
+        },
+        "video": {
+            "provider": video_provider,
+            "degraded": video_degraded,
+            "note": ("未配置生成 provider，仅产出提示词任务单"
+                     if video_provider == "none"
+                     else "Muse 桥接生成（非直连 provider，靠智能体回填）"
+                     if video_provider == "muse" else f"直连 provider：{video_provider}"),
+        },
+        "tts": {
+            "available": tts_available,
+            "engine": local_tts.get("engine"),
+            "checked": local_tts.get("checked", []),
+            "notes": local_tts.get("notes", []),
+            "degraded": tts_degraded,
+        },
+    }
+    is_degraded = llm_degraded or video_degraded or tts_degraded
+    fully_degraded = llm_degraded and video_degraded and tts_degraded
+    degraded["is_degraded"] = is_degraded
+    degraded["fully_degraded"] = fully_degraded
+
+    if is_degraded:
+        llm_part = (f"{llm_engine} 剧本" if llm_degraded else "LLM 剧本")
+        if video_provider == "none":
+            video_part = "无视频生成（仅提示词）"
+        elif video_provider == "muse":
+            video_part = "Muse 桥接生成"
+        else:
+            video_part = f"{video_provider} 生成"
+        tts_part = ("无配音" if tts_degraded
+                    else f"本地配音 {local_tts.get('engine')}")
+        prefix = "当前为降级模式" if fully_degraded else "当前为部分降级模式"
+        degraded_banner = f"{prefix}：{llm_part} / {video_part} / {tts_part}"
+    else:
+        degraded_banner = None
+
+    return {
+        "project_id": project_id,
+        "production_stage": project.get("production_stage", "sample"),
+        "stages": stages,
+        "current_stage": current_stage,
+        "completion": {
+            "total_shots": total_shots,
+            "generated_shots": generated_shots,
+            "percent": percent,
+            "episodes": len(episodes),
+            "exports": len(exports),
+        },
+        "degraded": degraded,
+        "degraded_banner": degraded_banner,
+    }
+
+
 # ---------- G5：批量生成 + 多 take ----------
 
 class BatchJobsIn(BaseModel):

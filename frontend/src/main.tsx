@@ -68,6 +68,7 @@ function App() {
   const [jobs, setJobs] = useState<any[]>([]);
   const [costs, setCosts] = useState<any>(null);
   const [exportInfo, setExportInfo] = useState<any>(null);
+  const [projectStatus, setProjectStatus] = useState<any>(null);
   const [error, setError] = useState("");
   const currentProject = projects.find(p => p.id === projectId);
 
@@ -83,6 +84,8 @@ function App() {
     setJobs(jobData.items);
     const costData = await api(`/api/costs?project_id=${pid}`).catch(() => null);
     setCosts(costData);
+    const statusData = await api(`/api/projects/${pid}/status`).catch(() => null);
+    setProjectStatus(statusData);
   }, []);
 
   useEffect(() => {
@@ -237,6 +240,37 @@ function App() {
           );
         })}
       </nav>
+
+      {projectId && projectStatus && (
+        <section className="bx-card" aria-label="阶段进度与降级状态">
+          <span className="bx-card-kicker">Pipeline Status · G12</span>
+          <h2>阶段进度</h2>
+          {projectStatus.degraded_banner && (
+            <p className="bx-badge" style={{display: "block", padding: "10px 14px", margin: "10px 0", whiteSpace: "normal"}}>
+              {projectStatus.degraded_banner}
+            </p>
+          )}
+          <nav className="bx-stepper" aria-label="项目流水线阶段" style={{margin: "10px 0"}}>
+            {(projectStatus.stages || []).map((s: any, i: number) => (
+              <React.Fragment key={s.key}>
+                <span className={s.key === projectStatus.current_stage ? "bx-step active" : "bx-step"}
+                  style={!s.available ? {opacity: 0.55} : undefined}>
+                  <span className="bx-step-num">{String(i + 1).padStart(2, "0")}</span>{s.label}
+                  {s.done && <span className="bx-badge bx-badge-green">✓ 完成</span>}
+                  {!s.available && <span className="bx-badge bx-badge-gray">未开放</span>}
+                  {s.key === projectStatus.current_stage && <span className="bx-step-dot" />}
+                </span>
+                {i < projectStatus.stages.length - 1 && <span className="bx-step-arrow">→</span>}
+              </React.Fragment>
+            ))}
+          </nav>
+          <p style={{fontSize: 14, color: "var(--bx-ink-2)", margin: 0}}>
+            完成度：{projectStatus.completion.total_shots} 镜中 {projectStatus.completion.generated_shots} 镜已生成
+            （{projectStatus.completion.percent}%）
+            {projectStatus.current_stage === "complete" && <> · 全部阶段已完成</>}
+          </p>
+        </section>
+      )}
 
       <section className="bx-card">
         <span className="bx-card-kicker">Projects</span>
