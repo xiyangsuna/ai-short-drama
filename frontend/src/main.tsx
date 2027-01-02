@@ -164,6 +164,162 @@ function PricingPanel() {
   );
 }
 
+// G17 多语言派生：翻译只走桥接任务（prompt_only 清单）或人工回填两条真路径；
+// 回填前译文一律标 pending，绝不用原文冒充译文。回填输入为 textarea 粘贴 JSON。
+const LOCALIZE_LANGS: Record<string, string> = {
+  en: "EN · English", ja: "JA · 日本語", ko: "KO · 한국어", es: "ES · Español",
+};
+const LOCALIZE_STATUS: Record<string, string> = {
+  pending_bridge: "待桥接翻译（pending_bridge）",
+  awaiting_import: "已部分回填（awaiting_import）",
+  done: "已完成（done）",
+};
+
+function LocalizedPanel({projectId}: {projectId: number}) {
+  const [items, setItems] = useState<any[]>([]);
+  const [episode, setEpisode] = useState(1);
+  const [lang, setLang] = useState("en");
+  const [lines, setLines] = useState<any>(null);
+  const [importText, setImportText] = useState("");
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+
+  const load = useCallback(async () => {
+    const data = await api(`/api/projects/${projectId}/localized`).catch(() => null);
+    setItems(data ? data.items : []);
+  }, [projectId]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function derive() {
+    setErr(""); setMsg("");
+    try {
+      const data = await api(`/api/projects/${projectId}/episodes/${episode}/localize`, {
+        method: "POST", body: JSON.stringify({target_lang: lang}),
+      });
+      setMsg(data.created
+        ? `已派生第 ${episode} 集 → ${lang.toUpperCase()}：共 ${data.total_lines} 条台词待译，已建桥接任务 #${data.bridge_job_id}（prompt_only 清单）；译文回填前全部标 pending，不会用原文冒充译文。`
+        : `第 ${episode} 集 → ${lang.toUpperCase()} 已有派生记录（幂等，未重复创建）。`);
+      await load();
+      await viewLines(episode, lang);
+    } catch (e: any) { setErr(`派生失败：${e.message}（请先确认该集已生成带台词的分镜）`); }
+  }
+
+  async function viewLines(ep: number, lg: string) {
+    setErr("");
+    try {
+      const data = await api(`/api/projects/${projectId}/episodes/${ep}/localize/${lg}/lines`);
+      setLines(data);
+      setImportText(JSON.stringify({lines: data.items.map((ln: any) => ({
+        line_id: ln.line_id, translated_text: ln.translated_text || "",
+      }))}, null, 2));
+    } catch (e: any) { setErr(`台词清单加载失败：${e.message}`); setLines(null); }
+  }
+
+  async function importLines() {
+    if (!lines) return;
+    setErr(""); setMsg("");
+    let parsed: any;
+    try {
+      parsed = JSON.parse(importText);
+    } catch {
+      setErr("回填内容不是合法 JSON：请粘贴 {\"lines\":[{\"line_id\":1,\"translated_text\":\"…\"}]} 格式，空译文会被后端拒绝。");
+      return;
+    }
+    const arr = Array.isArray(parsed) ? parsed : parsed.lines;
+    if (!Array.isArray(arr) || arr.length === 0) {
+      setErr("回填内容里没有 lines 数组：请至少填一条真实译文。");
+      return;
+    }
+    try {
+      const data = await api(
+        `/api/projects/${projectId}/episodes/${lines.origin_episode}/localize/${lines.target_lang}/import`,
+        {method: "POST", body: JSON.stringify({lines: arr.map((x: any) => ({
+          line_id: Number(x.line_id), translated_text: String(x.translated_text ?? "")}))})});
+      setMsg(data.status === "done"
+        ? `回填完成：${data.translated_count}/${data.total_lines} 条已译，派生状态 done，可下载目标语言字幕。`
+        : `已回填 ${data.translated_count}/${data.total_lines} 条，状态 awaiting_import，还差 ${data.pending_count} 条；未齐前字幕端点会返回 409，不会用原文凑数。`);
+      await load();
+      await viewLines(lines.origin_episode, lines.target_lang);
+    } catch (e: any) { setErr(`回填失败：${e.message}`); }
+  }
+
+  return (
+    <section className="bx-card">
+      <span className="bx-card-kicker">Localization · G17</span>
+      <h2>多语言派生</h2>
+      <p style={{color: "var(--bx-amber)", fontSize: 13}}>
+        无自动翻译：译文只能经桥接任务（prompt_only 待译清单）由外部翻译后回填，或在此人工回填；回填前一律标 pending，绝不用原文冒充译文。
+      </p>
+      <div style={{display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", margin: "12px 0"}}>
+        <label style={{fontSize: 12, color: "var(--bx-muted)"}}>集数
+          <input className="bx-input" type="number" min="1" style={{width: 80, marginLeft: 6}}
+            value={episode} onChange={e => setEpisode(Number(e.target.value) || 1)} />
+        </label>
+        <label style={{fontSize: 12, color: "var(--bx-muted)"}}>目标语言
+          <select className="bx-select" style={{marginLeft: 6}} value={lang} onChange={e => setLang(e.target.value)}>
+            {Object.entries(LOCALIZE_LANGS).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+          </select>
+        </label>
+        <button className="bx-btn bx-btn-primary" onClick={derive}>派生该语言版本</button>
+      </div>
+      {msg && <p style={{fontSize: 13}}>{msg}</p>}
+      {err && <p className="bx-error">{err}</p>}
+      {items.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无派生版本。选择集数与目标语言后点「派生该语言版本」。</p>}
+      {items.length > 0 && (
+        <table className="bx-table">
+          <thead><tr><th>原集</th><th>目标语言</th><th>状态</th><th>进度（已译/总数）</th><th>桥接任务</th><th>操作</th></tr></thead>
+          <tbody>
+            {items.map((it: any) => (
+              <tr key={it.id}>
+                <td>第{it.origin_episode}集</td>
+                <td>{String(it.target_lang).toUpperCase()}</td>
+                <td>{LOCALIZE_STATUS[it.status] || it.status}</td>
+                <td>{it.translated_lines}/{it.total_lines}</td>
+                <td>{it.bridge_job_id ? `#${it.bridge_job_id}` : "-"}</td>
+                <td style={{display: "flex", gap: 6, flexWrap: "wrap"}}>
+                  <button className="bx-btn" style={{padding: "4px 10px", fontSize: 12}}
+                    onClick={() => viewLines(it.origin_episode, it.target_lang)}>台词清单 / 回填</button>
+                  {it.status === "done"
+                    ? <a className="bx-btn" style={{padding: "4px 10px", fontSize: 12}}
+                        href={`/api/projects/${projectId}/episodes/${it.origin_episode}/localize/${it.target_lang}/subtitles`}>
+                        下载目标语言字幕 SRT</a>
+                    : <span style={{fontSize: 12, color: "var(--bx-muted)"}}>还差 {it.pending_lines} 条译文，字幕未就绪</span>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {lines && (
+        <div style={{marginTop: 14}}>
+          <p style={{fontSize: 13}}>台词清单：第 {lines.origin_episode} 集 → {String(lines.target_lang).toUpperCase()}
+            ｜已译 {lines.translated_count}/{lines.total}｜状态 {LOCALIZE_STATUS[lines.status] || lines.status}</p>
+          <table className="bx-table">
+            <thead><tr><th>line_id</th><th>镜</th><th>原文</th><th>译文</th><th>状态</th></tr></thead>
+            <tbody>
+              {lines.items.map((ln: any) => (
+                <tr key={ln.line_id}>
+                  <td>{ln.line_id}</td><td>{ln.shot ?? "-"}</td>
+                  <td>{ln.source_text}</td>
+                  <td>{ln.translated_text ?? "（待回填）"}</td>
+                  <td>{ln.status === "translated" ? "已译" : "pending 待译"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <label style={{fontSize: 12, color: "var(--bx-muted)", display: "block", marginTop: 10}}>
+            回填译文（粘贴 JSON：line_id + translated_text；空译文会被拒绝）
+            <textarea className="bx-input" style={{width: "100%", minHeight: 120, marginTop: 4}}
+              value={importText} onChange={e => setImportText(e.target.value)} />
+          </label>
+          <button className="bx-btn bx-btn-primary" style={{marginTop: 8}} onClick={importLines}>回填译文</button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function App() {
   const [health, setHealth] = useState<any>(null);
   const [projects, setProjects] = useState<any[]>([]);
@@ -503,6 +659,8 @@ function App() {
           ))}
         </section>
       )}
+
+      {projectId && <LocalizedPanel projectId={projectId} />}
 
       {shots.length > 0 && (
         <section className="bx-card">

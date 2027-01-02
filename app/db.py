@@ -144,6 +144,26 @@ CREATE TABLE IF NOT EXISTS distribution_stats (
     source TEXT NOT NULL DEFAULT 'manual',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS localized_episodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    origin_episode INTEGER NOT NULL,
+    target_lang TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending_bridge',
+    bridge_job_id INTEGER REFERENCES jobs(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(project_id, origin_episode, target_lang)
+);
+CREATE TABLE IF NOT EXISTS localized_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    localized_id INTEGER NOT NULL REFERENCES localized_episodes(id),
+    shot_id INTEGER REFERENCES shots(id),
+    line_no INTEGER NOT NULL,
+    source_text TEXT NOT NULL DEFAULT '',
+    translated_text TEXT,
+    status TEXT NOT NULL DEFAULT 'pending'
+);
 CREATE TABLE IF NOT EXISTS cost_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -766,6 +786,119 @@ def backfill_cost_actual(job: dict, actual_credits: float, billing: str) -> Opti
             (round(float(actual_credits), 2), billing, row["id"]))
         return _row(conn.execute(
             "SELECT * FROM cost_ledger WHERE id = ?", (row["id"],)).fetchone())
+
+
+# ---------- G17：多语言派生（localized episodes / lines） ----------
+# 红线：无 LLM Key 时不编造译文。译文只能经桥接 job（prompt_only 清单）由外部
+# 翻译后回填，或人工回填；回填前 translated_text 必须为 NULL、status=pending。
+
+def _localized_out(row) -> dict:
+    d = dict(row)
+    with connect() as conn:
+        counts = conn.execute(
+            "SELECT COUNT(*) AS total,"
+            " SUM(CASE WHEN status = 'translated' THEN 1 ELSE 0 END) AS done"
+            " FROM localized_lines WHERE localized_id = ?", (d["id"],)).fetchone()
+    d["total_lines"] = int(counts["total"] or 0)
+    d["translated_lines"] = int(counts["done"] or 0)
+    d["pending_lines"] = d["total_lines"] - d["translated_lines"]
+    return d
+
+
+def get_localized_episode(project_id: int, origin_episode: int,
+                          target_lang: str) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM localized_episodes WHERE project_id = ?"
+            " AND origin_episode = ? AND target_lang = ?",
+            (project_id, origin_episode, target_lang)).fetchone()
+    return _localized_out(row) if row else None
+
+
+def get_localized_by_id(localized_id: int) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM localized_episodes WHERE id = ?", (localized_id,)).fetchone()
+    return _localized_out(row) if row else None
+
+
+def create_localized_episode(project_id: int, origin_episode: int,
+                             target_lang: str) -> dict:
+    now = _now()
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO localized_episodes (project_id, origin_episode, target_lang,"
+            " status, bridge_job_id, created_at, updated_at)"
+            " VALUES (?, ?, ?, 'pending_bridge', NULL, ?, ?)",
+            (project_id, origin_episode, target_lang, now, now))
+        row = conn.execute(
+            "SELECT * FROM localized_episodes WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _localized_out(row)
+
+
+def set_localized_bridge_job(localized_id: int, bridge_job_id: int) -> Optional[dict]:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE localized_episodes SET bridge_job_id = ?, updated_at = ? WHERE id = ?",
+            (bridge_job_id, _now(), localized_id))
+        row = conn.execute(
+            "SELECT * FROM localized_episodes WHERE id = ?", (localized_id,)).fetchone()
+    return _localized_out(row) if row else None
+
+
+def update_localized_status(localized_id: int, status: str) -> Optional[dict]:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE localized_episodes SET status = ?, updated_at = ? WHERE id = ?",
+            (status, _now(), localized_id))
+        row = conn.execute(
+            "SELECT * FROM localized_episodes WHERE id = ?", (localized_id,)).fetchone()
+    return _localized_out(row) if row else None
+
+
+def add_localized_lines(localized_id: int, lines: list[dict]) -> list[dict]:
+    """lines: [{shot_id, line_no, source_text}]；译文一律 NULL / pending，不预填。"""
+    with connect() as conn:
+        for ln in lines:
+            conn.execute(
+                "INSERT INTO localized_lines (localized_id, shot_id, line_no,"
+                " source_text, translated_text, status) VALUES (?, ?, ?, ?, NULL, 'pending')",
+                (localized_id, ln.get("shot_id"), int(ln["line_no"]), ln["source_text"]))
+        rows = conn.execute(
+            "SELECT * FROM localized_lines WHERE localized_id = ? ORDER BY line_no",
+            (localized_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_localized_lines(localized_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM localized_lines WHERE localized_id = ? ORDER BY line_no",
+            (localized_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_localized_line(line_id: int) -> Optional[dict]:
+    with connect() as conn:
+        return _row(conn.execute(
+            "SELECT * FROM localized_lines WHERE id = ?", (line_id,)).fetchone())
+
+
+def set_localized_line_translation(line_id: int, translated_text: str) -> Optional[dict]:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE localized_lines SET translated_text = ?, status = 'translated'"
+            " WHERE id = ?", (translated_text, line_id))
+        return _row(conn.execute(
+            "SELECT * FROM localized_lines WHERE id = ?", (line_id,)).fetchone())
+
+
+def list_localized_episodes(project_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM localized_episodes WHERE project_id = ? ORDER BY id",
+            (project_id,)).fetchall()
+    return [_localized_out(r) for r in rows]
 
 
 def list_takes_for_project(project_id: int) -> list[dict]:

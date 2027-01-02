@@ -1269,6 +1269,182 @@ def pricing_simulate(body: PricingSimulateIn):
     return result
 
 
+# ---------- G17：多语言派生线 ----------
+# 红线：无 LLM Key 时绝不编造自动翻译。翻译只有两条真路径：
+# 1) 桥接任务：建 type=localize / provider=muse / status=prompt_only 的 job，
+#    prompt 里带待译清单，外部（Muse 智能体）翻译后经 /import 回填；
+# 2) 人工回填：前端/调用方把译文经 /import 逐条填入。
+# 回填前每条 line 都是 translated_text=NULL、status=pending，字幕端点在
+# 未齐时返回 409，绝不用原文冒充译文。
+
+class LocalizeIn(BaseModel):
+    target_lang: str
+
+
+class LocalizeLineIn(BaseModel):
+    line_id: int
+    translated_text: str
+
+
+class LocalizeImportIn(BaseModel):
+    lines: list[LocalizeLineIn]
+
+
+def _norm_lang(target_lang: str) -> str:
+    lang = (target_lang or "").strip().lower()
+    if not lang:
+        raise HTTPException(400, "target_lang 不能为空，请选择目标语言（如 en / ja / ko / es）")
+    return lang
+
+
+def _localized_or_404(project_id: int, episode: int, target_lang: str) -> dict:
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    loc = db.get_localized_episode(project_id, episode, _norm_lang(target_lang))
+    if loc is None:
+        raise HTTPException(
+            404, f"第 {episode} 集尚无 {target_lang} 派生版本，请先发起多语言派生")
+    return loc
+
+
+def _localized_lines_view(loc: dict) -> list[dict]:
+    view = []
+    for ln in db.list_localized_lines(loc["id"]):
+        shot = db.get_shot(ln["shot_id"]) if ln.get("shot_id") is not None else None
+        view.append({
+            "line_id": ln["id"], "localized_id": ln["localized_id"],
+            "shot_id": ln["shot_id"],
+            "shot": shot["shot"] if shot else None,
+            "episode": shot["episode"] if shot else loc["origin_episode"],
+            "line_no": ln["line_no"],
+            "source_text": ln["source_text"],
+            "translated_text": ln["translated_text"],
+            "status": ln["status"],
+        })
+    return view
+
+
+def _localized_payload(loc: dict, with_lines: bool = False) -> dict:
+    payload = {**loc,
+               "translated_count": loc["translated_lines"],
+               "pending_count": loc["pending_lines"],
+               "note": ("译文只能经桥接任务回填或人工回填；pending 条目尚未翻译，"
+                        "不会用原文冒充译文")}
+    if with_lines:
+        payload["lines"] = _localized_lines_view(loc)
+    return payload
+
+
+@app.post("/api/projects/{project_id}/episodes/{episode}/localize")
+def create_localized(project_id: int, episode: int, body: LocalizeIn):
+    """建派生集：按该集台词生成 pending lines + 一个 prompt_only 桥接 job。幂等。"""
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    lang = _norm_lang(body.target_lang)
+    existing = db.get_localized_episode(project_id, episode, lang)
+    if existing is not None:
+        return {**_localized_payload(existing, with_lines=True), "created": False}
+    shots = db.list_shots_by_episode(project_id, episode)
+    dialogue_shots = [s for s in shots if (s.get("dialogue") or "").strip()]
+    if not dialogue_shots:
+        raise HTTPException(400, "该集没有带台词的分镜，无法派生多语言版本；请先生成分镜")
+    loc = db.create_localized_episode(project_id, episode, lang)
+    lines = db.add_localized_lines(loc["id"], [
+        {"shot_id": s["id"], "line_no": i, "source_text": s["dialogue"].strip()}
+        for i, s in enumerate(dialogue_shots, 1)])
+    # 桥接 job：prompt_only 清单，prompt 含待译清单摘要（line_id/镜号/原文）
+    checklist = "\n".join(
+        f"{ln['line_no']}. [line_id={ln['id']} shot_id={ln['shot_id']}] {ln['source_text']}"
+        for ln in lines)
+    job = db.create_job({
+        "project_id": project_id, "shot_id": None, "type": "localize",
+        "tier": "draft_480p", "provider": "muse", "status": "prompt_only",
+        "approval": "not_required",
+        "prompt": (f"多语言派生翻译任务：项目 {project_id} 第 {episode} 集 → {lang}，"
+                   f"共 {len(lines)} 条待译台词。译文完成后经 "
+                   f"POST /api/projects/{project_id}/episodes/{episode}/localize/{lang}/import "
+                   f"按 line_id 回填；回填前不得用原文冒充译文。\n待译清单：\n{checklist}"),
+        "note": (f"G17 本地化桥接任务（prompt_only）：第 {episode} 集 → {lang}，"
+                 f"待译 {len(lines)} 条；无自动翻译，等待外部翻译后回填"),
+    })
+    loc = db.set_localized_bridge_job(loc["id"], job["id"])
+    return {**_localized_payload(loc, with_lines=True), "created": True,
+            "bridge_job": job}
+
+
+@app.get("/api/projects/{project_id}/episodes/{episode}/localize/{target_lang}/lines")
+def get_localized_lines(project_id: int, episode: int, target_lang: str):
+    """导出台词清单（line_id/shot/原文/译文/状态），供外部翻译或人工填写。"""
+    loc = _localized_or_404(project_id, episode, target_lang)
+    items = _localized_lines_view(loc)
+    return {"localized_id": loc["id"], "project_id": project_id,
+            "origin_episode": loc["origin_episode"], "target_lang": loc["target_lang"],
+            "status": loc["status"], "bridge_job_id": loc["bridge_job_id"],
+            "items": items, "lines": items, "total": len(items),
+            "translated_count": loc["translated_lines"],
+            "pending_count": loc["pending_lines"]}
+
+
+@app.post("/api/projects/{project_id}/episodes/{episode}/localize/{target_lang}/import")
+def import_localized_lines(project_id: int, episode: int, target_lang: str,
+                           body: LocalizeImportIn):
+    """回填译文：逐条置 translated；全齐 → done，部分 → awaiting_import。"""
+    loc = _localized_or_404(project_id, episode, target_lang)
+    if not body.lines:
+        raise HTTPException(400, "没有要回填的译文：lines 不能为空")
+    # 先全量校验再落库，避免半批脏数据
+    for item in body.lines:
+        if not (item.translated_text or "").strip():
+            raise HTTPException(
+                400, f"line_id={item.line_id} 的译文不能为空：请填写真实译文，"
+                     "不要用空值或原文凑数")
+        line = db.get_localized_line(item.line_id)
+        if line is None or line["localized_id"] != loc["id"]:
+            raise HTTPException(
+                400, f"line_id={item.line_id} 不属于这个派生版本，请从台词清单重新导出后再回填")
+    for item in body.lines:
+        db.set_localized_line_translation(item.line_id, item.translated_text.strip())
+    refreshed = db.get_localized_by_id(loc["id"])
+    new_status = "done" if refreshed["pending_lines"] == 0 else "awaiting_import"
+    refreshed = db.update_localized_status(loc["id"], new_status)
+    return _localized_payload(refreshed, with_lines=True)
+
+
+@app.get("/api/projects/{project_id}/episodes/{episode}/localize/{target_lang}/subtitles")
+def download_localized_subtitles(project_id: int, episode: int, target_lang: str):
+    """派生集齐后用 build_srt 同口径生成目标语言 SRT（译文 + 原时长）；未齐 409。"""
+    loc = _localized_or_404(project_id, episode, target_lang)
+    if loc["pending_lines"] > 0 or loc["status"] != "done":
+        raise HTTPException(
+            409, f"译文尚未齐全：还差 {loc['pending_lines']} 条未回填"
+                 f"（已译 {loc['translated_lines']}/{loc['total_lines']}），"
+                 "齐全后才能生成目标语言字幕；不会用原文凑数")
+    shots = db.list_shots_by_episode(project_id, episode)
+    by_shot = {ln["shot_id"]: ln for ln in db.list_localized_lines(loc["id"])}
+    translated_shots = []
+    for s in shots:
+        ln = by_shot.get(s["id"])
+        translated_shots.append({
+            **s, "dialogue": ln["translated_text"] if ln else ""})
+    srt = mastering.build_srt(translated_shots)
+    out_dir = (mastering.export_dir() / f"project-{project_id}"
+               / f"episode-{episode}" / f"localized-{loc['target_lang']}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "subtitles.srt"
+    path.write_text(srt, encoding="utf-8")
+    return FileResponse(str(path), media_type="application/x-subrip",
+                        filename=f"p{project_id}-e{episode}-{loc['target_lang']}.srt")
+
+
+@app.get("/api/projects/{project_id}/localized")
+def list_localized(project_id: int):
+    """派生关联留痕：列全部派生（origin_episode / bridge_job_id / 状态 / 进度）。"""
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    items = [_localized_payload(loc) for loc in db.list_localized_episodes(project_id)]
+    return {"project_id": project_id, "items": items, "total": len(items)}
+
+
 @app.get("/api/exports/{export_id}/download")
 def download_export(export_id: int):
     record = db.get_export(export_id)
