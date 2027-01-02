@@ -153,12 +153,14 @@ def test_cost_ledger_two_tiers_and_totals(client, project):
 # ---------- 任务审批 ----------
 
 def test_job_prompt_only_without_provider(client, project):
+    # G10 起：未显式传 provider 时走 provider_routes 路由决策，
+    # video 默认链 [muse, none] 命中 muse（显式 provider="none" 仍为 prompt_only，
+    # 见 test_muse_bridge.test_none_provider_unchanged_with_explicit_provider）
     job = client.post("/api/jobs", json={
         "project_id": project["id"], "type": "video", "prompt": "任意提示词"}).json()
-    assert job["provider"] == "none"
-    assert job["status"] == "prompt_only"  # 无 provider 只出任务单，不假装生成
-    resp = client.post(f"/api/jobs/{job['id']}/approve", json={"approved": True})
-    assert resp.status_code == 409  # prompt_only 不可审批
+    assert job["provider"] == "muse"
+    assert job["status"] == "awaiting_agent"
+    assert job["route_decision"]["job_id"] == job["id"]  # 路由决策已留痕并关联 job
 
 
 def test_job_approval_flow_with_provider(client, project, monkeypatch):
