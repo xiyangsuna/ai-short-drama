@@ -23,6 +23,23 @@ def test_regenerate_script_replaces_episodes(client, project):
     assert (ep if isinstance(ep, int) else len(ep)) == len(first["episodes"])
 
 
+def test_regenerate_storyboard_with_jobs_does_not_500(client, project):
+    """已有任务引用旧分镜时重新拆镜：不得 FK 约束 500，任务历史保留。"""
+    _gen_script(client, project)
+    b1 = client.post("/api/storyboards", json={"project_id": project["id"]}).json()
+    shot_id = b1["shots"][0]["id"]
+    job = client.post("/api/jobs", json={
+        "project_id": project["id"], "shot_id": shot_id, "type": "video",
+        "provider": "none", "prompt": "x"}).json()
+    r = client.post("/api/storyboards", json={"project_id": project["id"]})
+    assert r.status_code == 200
+    assert len(r.json()["shots"]) == len(b1["shots"])
+    jobs = client.get(f"/api/jobs?project_id={project['id']}").json()
+    kept = [j for j in (jobs.get("items", jobs) if isinstance(jobs, dict) else jobs)
+            if j["id"] == job["id"]]
+    assert kept and kept[0]["shot_id"] is None
+
+
 def test_regenerate_storyboard_replaces_shots_and_costs(client, project):
     _gen_script(client, project)
     b1 = client.post("/api/storyboards", json={"project_id": project["id"]}).json()

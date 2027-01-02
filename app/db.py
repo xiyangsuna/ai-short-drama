@@ -611,6 +611,10 @@ def save_shots(project_id: int, shots: list[dict]) -> list[dict]:
             "SELECT id FROM shots WHERE project_id = ?", (project_id,)).fetchall()]
         if old_ids:
             marks = ",".join("?" * len(old_ids))
+            # 历史任务/派生台词只把 shot_id 置空保留记录（FK 可空），
+            # take 与账本预估行随旧分镜一并清除（E2E 实测 FK 约束修复）
+            conn.execute(f"UPDATE jobs SET shot_id = NULL WHERE shot_id IN ({marks})", old_ids)
+            conn.execute(f"UPDATE localized_lines SET shot_id = NULL WHERE shot_id IN ({marks})", old_ids)
             conn.execute(f"DELETE FROM shot_takes WHERE shot_id IN ({marks})", old_ids)
             conn.execute(f"DELETE FROM cost_ledger WHERE shot_id IN ({marks})", old_ids)
             conn.execute("DELETE FROM shots WHERE project_id = ?", (project_id,))
