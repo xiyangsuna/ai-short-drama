@@ -300,6 +300,45 @@ def generate_script(s: ScriptIn):
     return result
 
 
+# ---------- 剧集 / 分镜回载（只读） ----------
+
+@app.get("/api/projects/{project_id}/episodes")
+def list_project_episodes(project_id: int):
+    """回载已保存剧集：选项目后前端据此恢复剧本区，不必重新生成。
+
+    项目不存在 404；项目尚无剧集时返回空 items（engine=None），不报错。
+    """
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    items = db.list_episodes(project_id)
+    return {"project_id": project_id, "items": items, "total": len(items),
+            "engine": items[0].get("engine") if items else None}
+
+
+@app.get("/api/projects/{project_id}/storyboard")
+def get_project_storyboard(project_id: int):
+    """回载已保存分镜：与 POST /api/storyboards 的 shots 同结构（落库行）。
+
+    只读，不重新拆镜、不写账本；「重新生成即替换」的行为仍只在 POST 端。
+    项目不存在 404；无分镜时返回空 shots，不报错。
+    """
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    shots = db.list_shots(project_id)
+    totals = {
+        tier: round(sum(s["duration_sec"] * RATES[tier]["credits_per_sec"] for s in shots), 2)
+        for tier in RATES
+    }
+    return {
+        "project_id": project_id,
+        "shots": shots,
+        "total_shots": len(shots),
+        "total_duration_sec": sum(s["duration_sec"] for s in shots),
+        "violations_total": sum(len(s.get("violations", [])) for s in shots),
+        "cost_estimate": totals,
+    }
+
+
 # ---------- 分镜 ----------
 
 @app.post("/api/storyboards")

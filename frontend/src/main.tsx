@@ -705,6 +705,15 @@ function App() {
   }, []);
 
   const loadProjectData = useCallback(async (pid: number) => {
+    // 回载剧本+分镜：选已有项目后自动恢复，不必再点「生成剧本+分镜」
+    // （此前 loadProjectData 唯独漏了这两块 state，是分镜不自动填充的根因）。
+    // 接口失败/无数据时回落为空态，沿用既有友好文案口径，不抛原始错误。
+    const epsData = await api(`/api/projects/${pid}/episodes`).catch(() => null);
+    setScript(epsData && epsData.items && epsData.items.length
+      ? {engine: epsData.engine, episodes: epsData.items, reloaded: true}
+      : null);
+    const boardData = await api(`/api/projects/${pid}/storyboard`).catch(() => null);
+    setShots(boardData ? (boardData.shots || []) : []);
     const chars = await api(`/api/characters?project_id=${pid}`);
     setCharacters(chars.items);
     const jobData = await api(`/api/jobs?project_id=${pid}`);
@@ -733,6 +742,7 @@ function App() {
 
   useEffect(() => {
     if (projectId) loadProjectData(projectId).catch(e => setError(String(e.message || e)));
+    else { setScript(null); setShots([]); }
   }, [projectId, loadProjectData]);
 
   async function createProject() {
