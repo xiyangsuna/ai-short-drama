@@ -1807,3 +1807,190 @@ def decide_provider(body: DecideIn):
         "chain_snapshot": decision["chain_snapshot"],
         "job_id": decision["job_id"],
     }
+
+# ---------- G11：分镜格视图（只读聚合，按集 → 场景分组） ----------
+
+def _grid_shot_out(shot: dict, takes: list[dict]) -> dict:
+    """格视图单镜结构：只回真实落库字段，不编造图片/视频。
+
+    video_url 仅在本镜有 video_ref 或已选 take 时给出，指向逐镜播放端点
+    /api/shots/{id}/video（文件不存在时该端点 404，前端可降级为占位块）。
+    """
+    selected = next((t for t in takes if t.get("selected")), None)
+    playable_ref = (selected or {}).get("video_ref") or shot.get("video_ref")
+    return {
+        "id": shot["id"], "shot": shot["shot"], "episode": shot["episode"],
+        "scene": shot["scene"], "location": shot.get("location", ""),
+        "scale": shot.get("scale", ""), "camera": shot.get("camera", ""),
+        "action": shot.get("action", ""), "dialogue": shot.get("dialogue", ""),
+        "duration_sec": shot.get("duration_sec"),
+        "head_frame_ref": shot.get("head_frame_ref"),
+        "tail_frame_ref": shot.get("tail_frame_ref"),
+        "video_ref": shot.get("video_ref"),
+        "selected_take": ({"id": selected["id"], "take_no": selected["take_no"],
+                           "video_ref": selected["video_ref"]} if selected else None),
+        "video_url": f"/api/shots/{shot['id']}/video" if playable_ref else None,
+        "has_media": bool(playable_ref or shot.get("head_frame_ref")),
+    }
+
+
+@app.get("/api/projects/{project_id}/storyboard/grid")
+def storyboard_grid(project_id: int):
+    """G11 格视图数据：按集 → 场景分组的 shots 结构。
+
+    同 scene 的连续镜归入同一组（组标题口径：场景号 + location，取组内首镜
+    的 location）；组内 shots 按镜号顺序排列，shots[i].tail_frame_ref 与
+    shots[i+1].head_frame_ref 即尾帧→首帧衔接点，前端据此打视觉标记。
+    项目不存在 404；项目无分镜时返回空 episodes，不报错。
+    """
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    shots = db.list_shots(project_id)
+    takes_by_shot: dict[int, list[dict]] = {}
+    for t in db.list_takes_for_project(project_id):
+        takes_by_shot.setdefault(t["shot_id"], []).append(t)
+
+    episodes_out: list[dict] = []
+    for ep_no in sorted({s["episode"] for s in shots}):
+        ep_shots = sorted((s for s in shots if s["episode"] == ep_no),
+                          key=lambda s: s["shot"])
+        scenes_out: list[dict] = []
+        for s in ep_shots:
+            out = _grid_shot_out(s, takes_by_shot.get(s["id"], []))
+            if scenes_out and scenes_out[-1]["scene"] == s["scene"]:
+                scenes_out[-1]["shots"].append(out)
+            else:
+                scenes_out.append({
+                    "scene": s["scene"],
+                    "location": s.get("location", ""),
+                    "title": f"场景{s['scene']} · {s.get('location', '') or '未标注地点'}",
+                    "shots": [out],
+                })
+        for g in scenes_out:
+            g["shot_count"] = len(g["shots"])
+            g["total_duration_sec"] = round(
+                sum(float(x["duration_sec"] or 0) for x in g["shots"]), 2)
+        episodes_out.append({
+            "episode": ep_no, "scenes": scenes_out,
+            "total_shots": len(ep_shots),
+            "total_duration_sec": round(
+                sum(float(s["duration_sec"] or 0) for s in ep_shots), 2),
+        })
+    return {"project_id": project_id, "episodes": episodes_out,
+            "total_episodes": len(episodes_out),
+            "total_shots": len(shots)}
+
+
+@app.get("/api/shots/{shot_id}/video")
+def download_shot_video(shot_id: int):
+    """逐镜播放：优先已选 take 的 video_ref，回退 shots.video_ref。
+
+    供 G13 放映室逐镜模式与 G11 格视图使用；ref 不是本地已存在文件时 404，
+    不编造内容。
+    """
+    shot = db.get_shot(shot_id)
+    if shot is None:
+        raise HTTPException(404, "分镜不存在")
+    selected = next((t for t in db.list_takes(shot_id) if t.get("selected")), None)
+    ref = (selected or {}).get("video_ref") or shot.get("video_ref")
+    if not ref or not Path(ref).exists():
+        raise HTTPException(404, "该镜暂无可播放的视频文件")
+    return FileResponse(ref, media_type="video/mp4",
+                        filename=Path(ref).name)
+
+
+# ---------- G13：放映室（只读聚合） ----------
+
+@app.get("/api/projects/{project_id}/screening")
+def screening(project_id: int):
+    """G13 放映室聚合：按集返回可播清单，全部来自真实落库数据。
+
+    每集口径：
+    - 有 kind='episode' 的成片导出记录（取最新一条）→ mode='final'，
+      items 只含成片一项，video_url 沿用 /api/exports/{id}/download。
+    - 否则回退逐镜：mode='shots'，items 为该集各镜中「已选 take 的
+      video_ref 优先，其次 shots.video_ref」的清单，video_url 指向
+      /api/shots/{shot_id}/video。
+    - 两者都没有 → mode='empty'，items=[] 并带友好说明 message，不 500。
+    subtitles_url 指向已有字幕端点（该集有分镜时才给，否则为 null）。
+    项目不存在 404；项目无任何集/分镜/导出时 episodes=[] + 顶层 message。
+    """
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    all_shots = db.list_shots(project_id)
+    all_exports = db.list_exports(project_id)
+    episode_rows = db.list_episodes(project_id)
+    takes_by_shot: dict[int, list[dict]] = {}
+    for t in db.list_takes_for_project(project_id):
+        takes_by_shot.setdefault(t["shot_id"], []).append(t)
+
+    episode_numbers = sorted(
+        {r["episode"] for r in episode_rows}
+        | {s["episode"] for s in all_shots}
+        | {e["episode"] for e in all_exports})
+    episodes_out: list[dict] = []
+    playable_episodes = 0
+    for ep_no in episode_numbers:
+        ep_shots = sorted((s for s in all_shots if s["episode"] == ep_no),
+                          key=lambda s: s["shot"])
+        subtitles_url = (
+            f"/api/projects/{project_id}/episodes/{ep_no}/subtitles"
+            if ep_shots else None)
+        ep_exports = [e for e in all_exports
+                      if e["episode"] == ep_no and e.get("kind") == "episode"
+                      and e.get("file_path")]
+        if ep_exports:
+            rec = ep_exports[-1]  # list_exports 按 id 升序，最新一条在最后
+            items = [{
+                "type": "final", "export_id": rec["id"],
+                "video_url": f"/api/exports/{rec['id']}/download",
+                "file_path": rec.get("file_path"),
+                "duration_sec": rec.get("duration_sec"),
+                "audio_engine": rec.get("audio_engine"),
+                "subtitle_mode": rec.get("subtitle_mode"),
+            }]
+            mode, message = "final", None
+        else:
+            items = []
+            for s in ep_shots:
+                selected = next(
+                    (t for t in takes_by_shot.get(s["id"], [])
+                     if t.get("selected")), None)
+                if selected:
+                    ref, source, take_id = selected["video_ref"], "selected_take", selected["id"]
+                elif s.get("video_ref"):
+                    ref, source, take_id = s["video_ref"], "video_ref", None
+                else:
+                    continue
+                items.append({
+                    "type": "shot", "shot_id": s["id"], "shot": s["shot"],
+                    "scene": s["scene"], "location": s.get("location", ""),
+                    "dialogue": s.get("dialogue", ""),
+                    "duration_sec": s.get("duration_sec"),
+                    "video_ref": ref, "source": source, "take_id": take_id,
+                    "video_url": f"/api/shots/{s['id']}/video",
+                })
+            if items:
+                mode, message = "shots", None
+            else:
+                mode = "empty"
+                message = ("本集暂无可播放内容：还没有导出成片，"
+                           "也没有已生成并回填的分镜视频。")
+        if items:
+            playable_episodes += 1
+        episodes_out.append({
+            "episode": ep_no, "mode": mode, "items": items,
+            "item_count": len(items),
+            "total_duration_sec": round(
+                sum(float(i["duration_sec"] or 0) for i in items), 2),
+            "subtitles_url": subtitles_url,
+            "message": message,
+        })
+    top_message = None
+    if playable_episodes == 0:
+        top_message = ("放映室暂无可播放内容：先在分镜区生成并回填视频，"
+                       "或导出整集成片后再来放映。")
+    return {"project_id": project_id, "episodes": episodes_out,
+            "total_episodes": len(episodes_out),
+            "playable_episodes": playable_episodes,
+            "message": top_message}

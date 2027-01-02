@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useState} from "react";
+import React, {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
 import "./theme.css";
 
@@ -48,6 +48,317 @@ function jobBadge(status: string): {cls: string; label: string} {
   }
 }
 const RUNNING_STATUSES = ["approved", "awaiting_agent"];
+
+// ---------- G13 字幕：SRT 解析为 cues（放映室同步显示用） ----------
+
+function _srtTimeToSec(t: string): number {
+  const m = t.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
+}
+
+function parseSrt(text: string): {start: number; end: number; text: string}[] {
+  const cues: {start: number; end: number; text: string}[] = [];
+  for (const block of text.replace(/\r\n/g, "\n").split(/\n\s*\n/)) {
+    const lines = block.split("\n").map(x => x.trim()).filter(Boolean);
+    const timeIdx = lines.findIndex(l => l.includes("-->"));
+    if (timeIdx < 0) continue;
+    const [a, b] = lines[timeIdx].split("-->");
+    const body = lines.slice(timeIdx + 1).join(" ");
+    if (body) cues.push({start: _srtTimeToSec(a), end: _srtTimeToSec(b), text: body});
+  }
+  return cues;
+}
+
+// 媒体 ref 是否可直接被浏览器加载（http(s) / 站内路径 / data URI）；
+// 形如 refs/xxx.mp4 的本地相对路径不是 URL，不拿去当图片地址编造呈现。
+function _isDirectUrl(ref: string): boolean {
+  return /^(https?:)?\/\//i.test(ref) || ref.startsWith("/") || ref.startsWith("data:");
+}
+function _isImageRef(ref: string): boolean {
+  return /\.(png|jpe?g|webp|gif|avif)(\?|#|$)/i.test(ref);
+}
+
+// ---------- G11 分镜格视图 ----------
+
+function GridShotMedia({s}: {s: any}) {
+  const head = s.head_frame_ref || "";
+  if (head && _isDirectUrl(head) && _isImageRef(head)) {
+    return <img className="bx-grid-media" src={head} alt={`镜${s.shot}首帧`} />;
+  }
+  if (head && _isDirectUrl(head) && !_isImageRef(head)) {
+    return <video className="bx-grid-media" src={head} muted preload="metadata" />;
+  }
+  if (s.video_url) {
+    // 有已选 take / video_ref 时用逐镜播放端点呈现首帧位（文件缺失时浏览器为空帧，不编造图）
+    return <video className="bx-grid-media" src={s.video_url} muted preload="metadata" />;
+  }
+  return (
+    <div className="bx-grid-placeholder">
+      <span className="bx-grid-placeholder-num">镜 {s.shot}</span>
+      <span>{s.scale || "景别未标注"}</span>
+      {head && <span className="bx-grid-ref">首帧：{head}</span>}
+      {!head && <span className="bx-grid-ref">暂无首帧素材</span>}
+    </div>
+  );
+}
+
+function StoryboardGrid({projectId, shots}: {projectId: number | null; shots: any[]}) {
+  const [grid, setGrid] = useState<any>(null);
+  const [gridErr, setGridErr] = useState("");
+
+  useEffect(() => {
+    if (!projectId) { setGrid(null); return; }
+    let alive = true;
+    api(`/api/projects/${projectId}/storyboard/grid`)
+      .then(d => { if (alive) { setGrid(d); setGridErr(""); } })
+      .catch(e => { if (alive) setGridErr(String(e.message || e)); });
+    return () => { alive = false; };
+  }, [projectId, shots.length]);
+
+  // 后端格数据未到/失败时，用本地 shots 按 集→场景 自行分组兜底（同一分组口径）
+  const episodes = useMemo(() => {
+    if (grid?.episodes) return grid.episodes;
+    const out: any[] = [];
+    for (const epNo of [...new Set(shots.map(s => s.episode ?? 1))].sort((a, b) => a - b)) {
+      const epShots = shots.filter(s => (s.episode ?? 1) === epNo);
+      const scenes: any[] = [];
+      for (const s of epShots) {
+        const shotOut = {...s, selected_take: null,
+          video_url: s.video_ref ? `/api/shots/${s.id}/video` : null};
+        if (scenes.length && scenes[scenes.length - 1].scene === (s.scene ?? 1)) {
+          scenes[scenes.length - 1].shots.push(shotOut);
+        } else {
+          scenes.push({scene: s.scene ?? 1, location: s.location || "",
+            title: `场景${s.scene ?? 1} · ${s.location || "未标注地点"}`, shots: [shotOut]});
+        }
+      }
+      out.push({episode: epNo, scenes});
+    }
+    return out;
+  }, [grid, shots]);
+
+  if (!episodes.length) {
+    return <p style={{color: "var(--bx-muted)"}}>暂无分镜数据，格视图无可呈现内容。</p>;
+  }
+  return (
+    <div className="bx-grid-wrap">
+      {gridErr && <p style={{color: "var(--bx-muted)", fontSize: 13}}>格视图数据接口暂不可用（{gridErr}），已用本地分镜数据分组呈现。</p>}
+      {episodes.map((ep: any) => (
+        <div key={ep.episode} className="bx-grid-episode">
+          <h3 className="bx-grid-ep-title">第{ep.episode}集</h3>
+          {ep.scenes.map((g: any) => (
+            <div key={g.scene} className="bx-grid-scene">
+              <div className="bx-grid-scene-title">{g.title}
+                <span className="bx-chip">{g.shots.length} 镜</span>
+                {g.total_duration_sec != null && <span className="bx-chip">{g.total_duration_sec}s</span>}
+              </div>
+              <div className="bx-grid-cells">
+                {g.shots.map((s: any, i: number) => {
+                  const last = i === g.shots.length - 1;
+                  return (
+                    <article key={s.id ?? s.shot} className="bx-grid-cell">
+                      <GridShotMedia s={s} />
+                      <div className="bx-grid-cell-body">
+                        <div className="bx-grid-cell-head">
+                          <span className="bx-shot-num">镜 {s.shot}</span>
+                          <span className="bx-chip">{s.scale}</span>
+                          <span className="bx-chip">{s.camera}</span>
+                          <span className="bx-chip">{s.duration_sec}s</span>
+                        </div>
+                        <p className="bx-grid-dialogue">{s.dialogue || "（无台词）"}</p>
+                        {s.selected_take && <p className="bx-grid-ref">已选 take {s.selected_take.take_no}：{s.selected_take.video_ref}</p>}
+                        {s.tail_frame_ref && <p className="bx-grid-ref">尾帧：{s.tail_frame_ref}</p>}
+                      </div>
+                      {!last && (
+                        <div className={s.tail_frame_ref ? "bx-grid-link" : "bx-grid-link bx-grid-link-weak"}>
+                          {s.tail_frame_ref
+                            ? <>尾帧 → 首帧衔接<span className="bx-grid-link-arrow">➜</span></>
+                            : <>顺序衔接（无尾帧记录）<span className="bx-grid-link-arrow">┄➜</span></>}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ---------- G13 放映室 ----------
+
+function ScreeningRoom({projectId}: {projectId: number}) {
+  const [data, setData] = useState<any>(null);
+  const [loadErr, setLoadErr] = useState("");
+  const [episode, setEpisode] = useState<number | null>(null);
+  const [idx, setIdx] = useState(0);
+  const [autoPlay, setAutoPlay] = useState(false);
+  const [subOn, setSubOn] = useState(true);
+  const [cues, setCues] = useState<{start: number; end: number; text: string}[]>([]);
+  const [curTime, setCurTime] = useState(0);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const restoreRef = useRef<{key: string; index: number; time: number} | null>(null);
+
+  const storageKey = (ep: number) => `screening:${projectId}:${ep}`;
+
+  useEffect(() => {
+    let alive = true;
+    setData(null); setLoadErr("");
+    api(`/api/projects/${projectId}/screening`)
+      .then(d => {
+        if (!alive) return;
+        setData(d);
+        const eps = d.episodes || [];
+        const firstPlayable = eps.find((e: any) => e.items?.length) || eps[0];
+        if (firstPlayable) setEpisode(firstPlayable.episode);
+      })
+      .catch(e => { if (alive) setLoadErr(String(e.message || e)); });
+    return () => { alive = false; };
+  }, [projectId]);
+
+  const entry = useMemo(
+    () => (data?.episodes || []).find((e: any) => e.episode === episode) || null,
+    [data, episode]);
+  const items: any[] = entry?.items || [];
+  const item = items[Math.min(idx, Math.max(items.length - 1, 0))] || null;
+
+  // 集内逐镜累计偏移：字幕 SRT 是整集时间轴，逐镜模式需用偏移对齐当前句
+  const offsets = useMemo(() => {
+    const out: number[] = []; let acc = 0;
+    for (const it of items) { out.push(acc); acc += Number(it.duration_sec || 0); }
+    return out;
+  }, [items]);
+  const totalDuration = entry?.total_duration_sec
+    || items.reduce((sum: number, it: any) => sum + Number(it.duration_sec || 0), 0);
+  const globalTime = (offsets[idx] || 0) + curTime;
+  const currentCue = subOn
+    ? cues.find(c => globalTime >= c.start && globalTime < c.end) || null
+    : null;
+  const progressPct = totalDuration > 0 ? Math.min(100, globalTime / totalDuration * 100) : 0;
+
+  // 切集时读进度记忆（project+episode 维度）
+  useEffect(() => {
+    if (episode == null) return;
+    let startIdx = 0, startTime = 0;
+    try {
+      const raw = localStorage.getItem(storageKey(episode));
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (Number.isFinite(saved.index)) startIdx = Math.max(0, Number(saved.index));
+        if (Number.isFinite(saved.time)) startTime = Math.max(0, Number(saved.time));
+      }
+    } catch { /* 记忆损坏时从头播放，不打扰用户 */ }
+    restoreRef.current = {key: storageKey(episode), index: startIdx, time: startTime};
+    setIdx(startIdx); setCurTime(0); setAutoPlay(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [episode, projectId, data]);
+
+  // 拉字幕 SRT 并解析为 cues（开关只控制显示，cues 本身随集加载）
+  useEffect(() => {
+    if (!entry?.subtitles_url) { setCues([]); return; }
+    let alive = true;
+    fetch(entry.subtitles_url).then(r => r.text())
+      .then(t => { if (alive) setCues(parseSrt(t)); })
+      .catch(() => { if (alive) setCues([]); });
+    return () => { alive = false; };
+  }, [entry?.subtitles_url]);
+
+  function handleLoadedMetadata() {
+    const v = videoRef.current; const r = restoreRef.current;
+    if (!v || !r || episode == null || r.key !== storageKey(episode)) return;
+    if (r.index === idx && r.time > 0) {
+      try { v.currentTime = r.time; } catch { /* 元数据未就绪时忽略，下次切集再恢复 */ }
+    }
+    restoreRef.current = null;
+  }
+
+  function handleTimeUpdate() {
+    const v = videoRef.current;
+    if (!v || episode == null) return;
+    setCurTime(v.currentTime);
+    try {
+      localStorage.setItem(storageKey(episode),
+        JSON.stringify({index: idx, time: v.currentTime}));
+    } catch { /* localStorage 不可用时不阻断播放 */ }
+  }
+
+  function handleEnded() {
+    if (idx < items.length - 1) { setIdx(idx + 1); setAutoPlay(true); setCurTime(0); }
+  }
+
+  function pickEpisode(ep: number) { setEpisode(ep); }
+  function pickItem(i: number) { setIdx(i); setAutoPlay(true); setCurTime(0); }
+
+  return (
+    <section className="bx-card">
+      <span className="bx-card-kicker">Screening Room · G13</span>
+      <h2>放映室</h2>
+      {loadErr && <p style={{color: "var(--bx-muted)"}}>放映数据暂时加载失败（{loadErr}），请稍后刷新重试。</p>}
+      {!loadErr && !data && <p style={{color: "var(--bx-muted)"}}>放映数据加载中…</p>}
+      {data && (data.episodes || []).length === 0 && (
+        <p style={{color: "var(--bx-muted)"}}>{data.message || "放映室暂无可播放内容：先生成分镜视频或导出整集成片后再来放映。"}</p>
+      )}
+      {data && (data.episodes || []).length > 0 && (
+        <>
+          <div className="bx-screen-episodes" role="tablist" aria-label="选集">
+            {data.episodes.map((e: any) => (
+              <button key={e.episode} className={e.episode === episode ? "bx-btn bx-btn-primary" : "bx-btn"}
+                onClick={() => pickEpisode(e.episode)}>
+                第{e.episode}集{e.mode === "final" ? " · 成片" : e.mode === "shots" ? ` · 逐镜${e.item_count}镜` : " · 暂无可播"}
+              </button>
+            ))}
+          </div>
+          {entry && entry.mode === "empty" && (
+            <p style={{color: "var(--bx-muted)"}}>{entry.message || "本集暂无可播放内容。"}</p>
+          )}
+          {entry && item && (
+            <div className="bx-screen-stage">
+              <video key={`${episode}-${idx}-${item.video_url}`} ref={videoRef} className="bx-screen-video"
+                src={item.video_url} controls autoPlay={autoPlay} preload="auto"
+                onLoadedMetadata={handleLoadedMetadata} onTimeUpdate={handleTimeUpdate}
+                onEnded={handleEnded} />
+              <div className="bx-screen-progress" aria-label="播放进度">
+                <div className="bx-screen-progress-bar" style={{width: `${progressPct}%`}} />
+              </div>
+              <p className="bx-screen-meta">
+                {entry.mode === "final"
+                  ? <>成片（导出 #{item.export_id}）</>
+                  : <>逐镜连播：第 {idx + 1} / {items.length} 镜（镜{item.shot} · {item.source === "selected_take" ? "已选 take" : "分镜视频"}）</>}
+                {" · "}进度 {globalTime.toFixed(1)}s / {totalDuration}s
+                <label className="bx-screen-subtoggle">
+                  <input type="checkbox" checked={subOn} onChange={e => setSubOn(e.target.checked)} /> 字幕
+                </label>
+              </p>
+              <div className="bx-screen-cue" aria-live="polite">
+                {subOn ? (currentCue ? currentCue.text : "…") : "字幕已关闭"}
+              </div>
+              {entry.mode === "shots" && items.length > 1 && (
+                <div className="bx-screen-shots">
+                  {items.map((it: any, i: number) => (
+                    <button key={it.shot_id} className={i === idx ? "bx-btn bx-btn-primary" : "bx-btn"}
+                      style={{padding: "4px 10px", fontSize: 12}} onClick={() => pickItem(i)}>
+                      镜{it.shot}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <p style={{fontSize: 12, color: "var(--bx-muted)", margin: "8px 0 0"}}>
+                播放进度会自动记住（按项目+集数存本机），重新进入本集会从上次位置继续。
+              </p>
+            </div>
+          )}
+          {data.message && data.playable_episodes === 0 && (
+            <p style={{color: "var(--bx-muted)"}}>{data.message}</p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
 
 const box: React.CSSProperties = {
   border: "1px solid #e3e6ea", borderRadius: 12, padding: 16, marginBottom: 16, background: "#fff",
@@ -363,6 +674,7 @@ function App() {
   const [propForm, setPropForm] = useState({name: "", description: "", ref_image: ""});
   const [assetMsg, setAssetMsg] = useState("");
   const [shots, setShots] = useState<any[]>([]);
+  const [boardView, setBoardView] = useState<"cards" | "grid">("cards");
   const [jobs, setJobs] = useState<any[]>([]);
   const [costs, setCosts] = useState<any>(null);
   const [distItems, setDistItems] = useState<any[]>([]);
@@ -893,6 +1205,14 @@ function App() {
           <span className="bx-card-kicker">Storyboard</span>
           <h2>分镜表（行内可编辑，违规标红）</h2>
           <p style={{color: "var(--bx-ink-2)"}}>总时长 {totals.duration}s · 预计成本 草稿480p {totals.draft} credits / 成片720p {totals.final} credits（本地预估费率）</p>
+          <div style={{display: "flex", gap: 8, margin: "10px 0 4px"}} role="tablist" aria-label="分镜视图切换">
+            <button className={boardView === "cards" ? "bx-btn bx-btn-primary" : "bx-btn"}
+              style={{padding: "6px 14px", fontSize: 13}} onClick={() => setBoardView("cards")}>卡片流</button>
+            <button className={boardView === "grid" ? "bx-btn bx-btn-primary" : "bx-btn"}
+              style={{padding: "6px 14px", fontSize: 13}} onClick={() => setBoardView("grid")}>格视图</button>
+          </div>
+          {boardView === "grid" && <StoryboardGrid projectId={projectId} shots={shots} />}
+          {boardView === "cards" && (
           <div className="bx-shot-list">
             {shots.map(s => {
               const v = validateShot(s);
@@ -951,8 +1271,11 @@ function App() {
               );
             })}
           </div>
+          )}
         </section>
       )}
+
+      {projectId && <ScreeningRoom projectId={projectId} />}
 
       {projectId && (
         <section className="bx-card">
