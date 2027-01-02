@@ -164,6 +164,23 @@ CREATE TABLE IF NOT EXISTS localized_lines (
     translated_text TEXT,
     status TEXT NOT NULL DEFAULT 'pending'
 );
+CREATE TABLE IF NOT EXISTS provider_routes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_type TEXT NOT NULL UNIQUE,
+    chain TEXT NOT NULL DEFAULT '[]',
+    cost_cap_credits REAL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS route_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_type TEXT NOT NULL,
+    chosen_provider TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    chain_snapshot TEXT NOT NULL DEFAULT '[]',
+    job_id INTEGER REFERENCES jobs(id),
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cost_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -216,9 +233,22 @@ _MIGRATIONS = {
 }
 
 
+# G10 默认路由种子：task_type -> provider 优先链（只含现有 provider，不接付费供应商）
+DEFAULT_PROVIDER_ROUTES = {
+    "script": ["llm", "rule"],
+    "video": ["muse", "none"],
+    "tts": ["local", "muse", "none"],
+}
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        for task_type, chain in DEFAULT_PROVIDER_ROUTES.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO provider_routes (task_type, chain, cost_cap_credits,"
+                " enabled, updated_at) VALUES (?, ?, NULL, 1, ?)",
+                (task_type, json.dumps(chain), _now()))
         for table, columns in _MIGRATIONS.items():
             existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for col, ddl in columns.items():
@@ -909,3 +939,96 @@ def list_takes_for_project(project_id: int) -> list[dict]:
             " WHERE s.project_id = ? ORDER BY t.shot_id, t.take_no",
             (project_id,)).fetchall()
     return [_take_out(r) for r in rows]
+
+
+# ---------- provider routes（G10 可编程路由） ----------
+
+def _route_out(row) -> dict:
+    d = dict(row)
+    d["chain"] = json.loads(d["chain"])
+    d["enabled"] = bool(d["enabled"])
+    return d
+
+
+def list_provider_routes() -> list[dict]:
+    with connect() as conn:
+        return [_route_out(r) for r in conn.execute(
+            "SELECT * FROM provider_routes ORDER BY task_type").fetchall()]
+
+
+def get_provider_route(task_type: str) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM provider_routes WHERE task_type = ?", (task_type,)).fetchone()
+    return _route_out(row) if row else None
+
+
+def upsert_provider_route(task_type: str, chain: Optional[list] = None,
+                          cost_cap_credits: Optional[float] = None,
+                          enabled: Optional[bool] = None,
+                          clear_cost_cap: bool = False) -> dict:
+    """新建或更新一条路由规则；未传字段保持原值（新规则用传入值/默认）。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM provider_routes WHERE task_type = ?", (task_type,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO provider_routes (task_type, chain, cost_cap_credits, enabled,"
+                " updated_at) VALUES (?, ?, ?, ?, ?)",
+                (task_type, json.dumps(chain or []), cost_cap_credits,
+                 1 if enabled is not False else 0, _now()))
+        else:
+            cur = _route_out(row)
+            new_chain = chain if chain is not None else cur["chain"]
+            new_cap = (None if clear_cost_cap else
+                       cost_cap_credits if cost_cap_credits is not None
+                       else cur["cost_cap_credits"])
+            new_enabled = cur["enabled"] if enabled is None else enabled
+            conn.execute(
+                "UPDATE provider_routes SET chain = ?, cost_cap_credits = ?, enabled = ?,"
+                " updated_at = ? WHERE task_type = ?",
+                (json.dumps(new_chain), new_cap, 1 if new_enabled else 0,
+                 _now(), task_type))
+        row = conn.execute(
+            "SELECT * FROM provider_routes WHERE task_type = ?", (task_type,)).fetchone()
+    return _route_out(row)
+
+
+def _decision_out(row) -> dict:
+    d = dict(row)
+    d["chain_snapshot"] = json.loads(d["chain_snapshot"])
+    return d
+
+
+def add_route_decision(task_type: str, chosen_provider: str, reason: str,
+                       chain_snapshot: list, job_id: Optional[int] = None) -> dict:
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO route_decisions (task_type, chosen_provider, reason,"
+            " chain_snapshot, job_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (task_type, chosen_provider, reason,
+             json.dumps(chain_snapshot, ensure_ascii=False), job_id, _now()))
+        return _decision_out(conn.execute(
+            "SELECT * FROM route_decisions WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def link_decision_job(decision_id: int, job_id: int) -> Optional[dict]:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE route_decisions SET job_id = ? WHERE id = ?", (job_id, decision_id))
+        row = conn.execute(
+            "SELECT * FROM route_decisions WHERE id = ?", (decision_id,)).fetchone()
+    return _decision_out(row) if row else None
+
+
+def list_route_decisions(task_type: Optional[str] = None, limit: int = 50) -> list[dict]:
+    with connect() as conn:
+        if task_type:
+            rows = conn.execute(
+                "SELECT * FROM route_decisions WHERE task_type = ?"
+                " ORDER BY id DESC LIMIT ?", (task_type, limit)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM route_decisions ORDER BY id DESC LIMIT ?",
+                (limit,)).fetchall()
+    return [_decision_out(r) for r in rows]

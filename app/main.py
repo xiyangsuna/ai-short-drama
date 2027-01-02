@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app import db, mastering, pricing
+from app import db, mastering, mirror, pricing, routing
 from app.scripts import current_engine, generate as generate_script_data
 from app.storyboard import RATES, build_shots, cost_entries_for_shot, validate_shot
 from app.templates import TEMPLATES, get_template
@@ -323,7 +323,22 @@ def _check_stage_gate(project_id: Optional[int], shot_id: Optional[int]) -> None
 @app.post("/api/jobs")
 def create_job(job: JobIn):
     _check_stage_gate(job.project_id, job.shot_id)
-    provider = job.provider or os.getenv("VIDEO_PROVIDER", "none")
+    # G10 路由接线：显式 provider > 环境变量 VIDEO_PROVIDER（部署级配置）>
+    # provider_routes 路由决策（decide 结果填 provider 并留痕，建 job 后回填 job_id）
+    decision = None
+    if job.provider:
+        provider = job.provider
+    elif os.getenv("VIDEO_PROVIDER"):
+        provider = os.getenv("VIDEO_PROVIDER")
+    else:
+        _dur = 0.0
+        if job.shot_id is not None:
+            _shot = db.get_shot(job.shot_id)
+            if _shot is not None:
+                _dur = float(_shot["duration_sec"])
+        decision = routing.decide(
+            job.type, est_credits=_unit_estimate(job.type, job.tier, _dur))
+        provider = decision["provider"]
     if provider == "none":
         status, approval, note = "prompt_only", "not_required", "未配置生成provider，仅产出提示词任务单"
     elif provider == "muse":
@@ -346,6 +361,8 @@ def create_job(job: JobIn):
         "status": status, "approval": approval, "note": note,
         "unit_estimate": _unit_estimate(job.type, job.tier, duration),
     })
+    if decision is not None:
+        item["route_decision"] = db.link_decision_job(decision["id"], item["id"])
     if provider == "muse" and job.project_id is not None and job.type == "video":
         # Muse 生成没有对外单价：estimated 用本地费率预估，actual 留 null 并标注计费口径
         duration = 0.0
@@ -1454,3 +1471,119 @@ def download_export(export_id: int):
         raise HTTPException(404, "导出文件已不存在")
     return FileResponse(record["file_path"], media_type="video/mp4",
                         filename=Path(record["file_path"]).name)
+
+
+# ---------- G9：项目目录镜像双轨（SQLite 为准，目录为交换面） ----------
+
+@app.post("/api/projects/{project_id}/mirror/export")
+def export_mirror(project_id: int):
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    result = mirror.export_project_mirror(project_id)
+    result["note"] = "SQLite 为准，本目录为交换面镜像（project.json/script.md/shots.json/assets/exports）"
+    return result
+
+
+@app.get("/api/projects/{project_id}/mirror/verify")
+def verify_mirror_api(project_id: int):
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    return mirror.verify_mirror(project_id)
+
+
+@app.post("/api/projects/{project_id}/mirror/import")
+def import_mirror(project_id: int):
+    """从镜像回读并校验后返回回读摘要。
+
+    只校验 + 摘要，不覆盖 DB：如镜像与 DB 不一致，verify.diffs 会明确
+    报告差异，overwritten 恒为 False（覆盖入库不在本功能范围）。
+    """
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    root = mirror.project_mirror_dir(project_id)
+    try:
+        data = mirror.read_project_mirror(root)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, f"镜像不存在或不完整：{exc}（先调用 mirror/export 导出）")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"镜像解析失败：{exc}")
+    verify = mirror.verify_mirror(project_id)
+    return {
+        "project_id": project_id,
+        "dir": str(root),
+        "summary": {
+            "title": (data["project"] or {}).get("title"),
+            "episodes": len(data["episodes"]),
+            "shots": len(data["shots"]),
+            "characters": len(data["characters"]),
+            "exports": len(data["exports"]),
+            "exported_at": data["exported_at"],
+        },
+        "consistent": verify["consistent"],
+        "verify": verify,
+        "overwritten": False,
+        "note": ("回读仅做校验与摘要，未覆盖 DB（SQLite 为准）；"
+                 "如镜像与 DB 不一致，差异见 verify.diffs，不静默处理"),
+    }
+
+
+# ---------- G10：provider 可编程路由 ----------
+
+class ProviderRouteIn(BaseModel):
+    chain: Optional[list[str]] = None
+    cost_cap_credits: Optional[float] = Field(default=None, ge=0)
+    clear_cost_cap: bool = False
+    enabled: Optional[bool] = None
+
+
+class DecideIn(BaseModel):
+    task_type: str
+    est_credits: Optional[float] = Field(default=None, ge=0)
+
+
+@app.get("/api/provider-routes")
+def list_provider_routes():
+    items = db.list_provider_routes()
+    return {"items": items, "total": len(items),
+            "note": "只在现有 provider 集合（rule/muse/none/local/llm）内路由，不接付费供应商"}
+
+
+@app.get("/api/provider-routes/decisions")
+def list_route_decisions(task_type: Optional[str] = None, limit: int = 50):
+    items = db.list_route_decisions(task_type=task_type, limit=max(1, min(limit, 200)))
+    return {"items": items, "total": len(items)}
+
+
+@app.put("/api/provider-routes/{task_type}")
+def update_provider_route(task_type: str, body: ProviderRouteIn):
+    if body.chain is not None:
+        valid = routing.valid_providers(task_type)
+        unknown = [p for p in body.chain if p not in routing.ALL_PROVIDERS]
+        mismatched = [p for p in body.chain
+                      if p in routing.ALL_PROVIDERS and p not in valid]
+        if unknown:
+            raise HTTPException(
+                400, f"未知 provider：{unknown}；现有 provider 集合为 "
+                     f"{sorted(routing.ALL_PROVIDERS)}，请从中选择")
+        if mismatched:
+            raise HTTPException(
+                400, f"provider {mismatched} 与任务类型 {task_type} 不相符；"
+                     f"该任务可用 provider：{sorted(valid)}")
+        if not body.chain:
+            raise HTTPException(400, "chain 不能为空数组（禁用规则请用 enabled=false）")
+    return db.upsert_provider_route(
+        task_type, chain=body.chain, cost_cap_credits=body.cost_cap_credits,
+        enabled=body.enabled, clear_cost_cap=body.clear_cost_cap)
+
+
+@app.post("/api/provider-routes/decide")
+def decide_provider(body: DecideIn):
+    decision = routing.decide(body.task_type, est_credits=body.est_credits)
+    return {
+        "task_type": body.task_type,
+        "provider": decision["chosen_provider"],
+        "reason": decision["reason"],
+        "decision_id": decision["id"],
+        "chain_snapshot": decision["chain_snapshot"],
+        "job_id": decision["job_id"],
+    }
