@@ -20,9 +20,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app import db, mastering, mirror, pricing, routing
+from app import assets_extract, db, mastering, mirror, pricing, routing
 from app.scripts import current_engine, generate as generate_script_data
-from app.storyboard import RATES, build_shots, cost_entries_for_shot, validate_shot
+from app.storyboard import (RATES, asset_prompt_segment, build_shots,
+                            cost_entries_for_shot, validate_shot)
 from app.templates import TEMPLATES, get_template
 
 SAMPLE_STAGE_MAX_EPISODE = 3  # G3：样片阶段只允许前 3 集建生成任务
@@ -55,6 +56,10 @@ class CharacterIn(BaseModel):
     costume: str = ""
     voice: str = ""
     reference_image: str = ""
+    # G7 多槽位参考图：{portrait|three_view|expression|outfit: 引用字符串}
+    ref_slots: dict = {}
+    # G7 跨项目角色库标记：True = 库角色，可被其他项目锁定版本引用
+    is_library: bool = False
     seed: Optional[int] = None
 
 
@@ -64,7 +69,13 @@ class CharacterUpdate(BaseModel):
     costume: Optional[str] = None
     voice: Optional[str] = None
     reference_image: Optional[str] = None
+    ref_slots: Optional[dict] = None
+    is_library: Optional[bool] = None
     seed: Optional[int] = None
+
+
+class CharacterRefIn(BaseModel):
+    character_id: int
 
 
 class LockIn(BaseModel):
@@ -93,6 +104,9 @@ class ShotUpdate(BaseModel):
     prompt: Optional[str] = None
     action: Optional[str] = None
     scale: Optional[str] = None
+    # G8 分镜引用场景/道具资产：已确认资产的 description 会注入 prompt
+    scene_asset_id: Optional[int] = None
+    prop_ids: Optional[list[int]] = None
 
 
 class JobIn(BaseModel):
@@ -181,6 +195,13 @@ def list_characters(project_id: Optional[int] = None):
     return {"items": items, "total": len(items)}
 
 
+@app.get("/api/characters/library")
+def list_library_characters():
+    """G7 角色库：全部 is_library 角色（跨项目可引用）。须注册在 {character_id} 之前。"""
+    items = db.list_library_characters()
+    return {"items": items, "total": len(items)}
+
+
 @app.get("/api/characters/{character_id}")
 def get_character(character_id: int):
     char = db.get_character(character_id)
@@ -226,6 +247,42 @@ def character_versions(character_id: int):
     return {"items": items, "total": len(items)}
 
 
+# ---------- G7 跨项目角色引用（锁定版本） ----------
+
+@app.post("/api/projects/{project_id}/character-refs")
+def create_character_ref(project_id: int, body: CharacterRefIn):
+    """把库角色以其当前 version 锁定引用进项目；重复引用返回已有记录（200）。"""
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    char = db.get_character(body.character_id)
+    if char is None:
+        raise HTTPException(404, "角色卡不存在")
+    if not char["is_library"]:
+        raise HTTPException(400, "该角色未标记为库角色（is_library），不能跨项目引用")
+    ref, created = db.create_character_ref(project_id, body.character_id)
+    ref["character"] = db.get_character_snapshot(
+        body.character_id, ref["locked_version"])
+    ref["already_exists"] = not created
+    return ref
+
+
+@app.get("/api/projects/{project_id}/character-refs")
+def list_character_refs(project_id: int):
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    items = db.list_character_refs(project_id)
+    return {"items": items, "total": len(items)}
+
+
+@app.delete("/api/projects/{project_id}/character-refs/{ref_id}")
+def delete_character_ref(project_id: int, ref_id: int):
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    if not db.delete_character_ref(project_id, ref_id):
+        raise HTTPException(404, "角色引用不存在")
+    return {"deleted": ref_id}
+
+
 # ---------- 剧本 ----------
 
 @app.post("/api/scripts/generate")
@@ -255,7 +312,8 @@ def create_storyboard(body: StoryboardIn):
         if not episodes:
             episodes = db.list_episodes(body.project_id)
         if not characters:
-            characters = db.list_characters(body.project_id)
+            # G7：自有角色 + character_refs 引用的库角色（锁定版本快照）
+            characters = db.resolve_storyboard_characters(body.project_id)
     if not episodes:
         raise HTTPException(400, "没有可拆解的剧本：先生成剧本或传入 episodes")
     shots = build_shots(episodes, characters)
@@ -283,14 +341,174 @@ def create_storyboard(body: StoryboardIn):
     }
 
 
+def _inject_confirmed_assets(prompt: str, scene_asset_id, prop_ids) -> str:
+    """G8：把已确认（confirmed）场景/道具的 description 按固定格式注入 prompt。
+
+    格式：[场景资产] {name}：{description} / [道具资产] {name}：{description}，
+    以「；」追加；未确认（candidate）或不存在的资产不注入，同名段不重复注入。
+    """
+    segments = []
+    if scene_asset_id is not None:
+        scene = db.get_scene(scene_asset_id)
+        if scene and scene["status"] == "confirmed":
+            segments.append(asset_prompt_segment("scene", scene))
+    for pid in prop_ids or []:
+        prop = db.get_prop(pid)
+        if prop and prop["status"] == "confirmed":
+            segments.append(asset_prompt_segment("prop", prop))
+    for seg in segments:
+        if seg not in prompt:
+            prompt = f"{prompt}；{seg}" if prompt else seg
+    return prompt
+
+
 @app.put("/api/shots/{shot_id}")
 def update_shot(shot_id: int, data: ShotUpdate):
     shot = db.get_shot(shot_id)
     if shot is None:
         raise HTTPException(404, "分镜不存在")
-    merged = {**shot, **data.model_dump(exclude_none=True)}
+    payload = data.model_dump(exclude_none=True)
+    if "scene_asset_id" in payload or "prop_ids" in payload:
+        # 本次更新带资产引用时，按（新值优先、否则沿用已存值）注入已确认资产
+        base_prompt = payload.get("prompt", shot["prompt"])
+        payload["prompt"] = _inject_confirmed_assets(
+            base_prompt,
+            payload.get("scene_asset_id", shot.get("scene_asset_id")),
+            payload.get("prop_ids", shot.get("prop_ids")))
+    merged = {**shot, **payload}
     violations = validate_shot(merged)
-    return db.update_shot(shot_id, data.model_dump(exclude_none=True), violations)
+    return db.update_shot(shot_id, payload, violations)
+
+
+# ---------- G8 场景/道具资产：提取 / 确认 / CRUD ----------
+
+class AssetIn(BaseModel):
+    project_id: int
+    name: str
+    description: str = ""
+    ref_image: str = ""
+    status: str = "candidate"
+
+
+class AssetUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    ref_image: Optional[str] = None
+    status: Optional[str] = None
+
+
+def _asset_or_404(kind: str, asset_id: int) -> dict:
+    asset = db.get_scene(asset_id) if kind == "scenes" else db.get_prop(asset_id)
+    if asset is None:
+        raise HTTPException(404, "场景资产不存在" if kind == "scenes" else "道具资产不存在")
+    return asset
+
+
+def _create_asset_endpoint(kind: str, body: AssetIn):
+    if db.get_project(body.project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    if body.status not in ("candidate", "confirmed"):
+        raise HTTPException(400, "status 只能是 candidate 或 confirmed")
+    fn = db.create_scene if kind == "scenes" else db.create_prop
+    return fn(body.model_dump())
+
+
+def _list_assets_endpoint(kind: str, project_id: Optional[int]):
+    fn = db.list_scenes if kind == "scenes" else db.list_props
+    items = fn(project_id)
+    return {"items": items, "total": len(items)}
+
+
+def _update_asset_endpoint(kind: str, asset_id: int, body: AssetUpdate):
+    _asset_or_404(kind, asset_id)
+    if body.status is not None and body.status not in ("candidate", "confirmed"):
+        raise HTTPException(400, "status 只能是 candidate 或 confirmed")
+    fn = db.update_scene if kind == "scenes" else db.update_prop
+    return fn(asset_id, body.model_dump(exclude_none=True))
+
+
+def _delete_asset_endpoint(kind: str, asset_id: int):
+    _asset_or_404(kind, asset_id)
+    fn = db.delete_scene if kind == "scenes" else db.delete_prop
+    fn(asset_id)
+    return {"deleted": asset_id}
+
+
+@app.post("/api/projects/{project_id}/assets/extract")
+def extract_assets(project_id: int):
+    """规则提取（engine=rule，非 LLM）：从 episodes 的 scenes 文本提取
+    candidate 场景/道具，按名与已有资产去重，须人工确认后才注入分镜。"""
+    if db.get_project(project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    episodes = db.list_episodes(project_id)
+    found_scenes, found_props = assets_extract.extract_assets(episodes)
+    existing_scenes = {s["name"] for s in db.list_scenes(project_id)}
+    existing_props = {p["name"] for p in db.list_props(project_id)}
+    new_scenes = [db.create_scene({**s, "project_id": project_id})
+                  for s in found_scenes if s["name"] not in existing_scenes]
+    new_props = [db.create_prop({**p, "project_id": project_id})
+                 for p in found_props if p["name"] not in existing_props]
+    return {
+        "project_id": project_id,
+        "engine": "rule",
+        "note": "规则提取（engine=rule），非 LLM 提取；结果为 candidate，人工确认后才注入分镜",
+        "scenes": {"items": new_scenes, "created": len(new_scenes),
+                   "found": len(found_scenes)},
+        "props": {"items": new_props, "created": len(new_props),
+                  "found": len(found_props)},
+    }
+
+
+@app.post("/api/scenes")
+def create_scene(body: AssetIn):
+    return _create_asset_endpoint("scenes", body)
+
+
+@app.get("/api/scenes")
+def list_scenes(project_id: Optional[int] = None):
+    return _list_assets_endpoint("scenes", project_id)
+
+
+@app.put("/api/scenes/{scene_id}")
+def update_scene(scene_id: int, body: AssetUpdate):
+    return _update_asset_endpoint("scenes", scene_id, body)
+
+
+@app.delete("/api/scenes/{scene_id}")
+def delete_scene(scene_id: int):
+    return _delete_asset_endpoint("scenes", scene_id)
+
+
+@app.post("/api/scenes/{scene_id}/confirm")
+def confirm_scene(scene_id: int):
+    _asset_or_404("scenes", scene_id)
+    return db.confirm_scene(scene_id)
+
+
+@app.post("/api/props")
+def create_prop(body: AssetIn):
+    return _create_asset_endpoint("props", body)
+
+
+@app.get("/api/props")
+def list_props(project_id: Optional[int] = None):
+    return _list_assets_endpoint("props", project_id)
+
+
+@app.put("/api/props/{prop_id}")
+def update_prop(prop_id: int, body: AssetUpdate):
+    return _update_asset_endpoint("props", prop_id, body)
+
+
+@app.delete("/api/props/{prop_id}")
+def delete_prop(prop_id: int):
+    return _delete_asset_endpoint("props", prop_id)
+
+
+@app.post("/api/props/{prop_id}/confirm")
+def confirm_prop(prop_id: int):
+    _asset_or_404("props", prop_id)
+    return db.confirm_prop(prop_id)
 
 
 # ---------- 生成任务（逐条审批） ----------
@@ -400,10 +618,12 @@ def export_jobs(provider: str = "muse", status: str = "approved"):
         shot = db.get_shot(job["shot_id"]) if job["shot_id"] is not None else None
         characters = []
         if job["project_id"] is not None:
+            # G7：自有已锁定角色 + 引用库角色（锁定版本快照，resolve 已置 locked）
             characters = [
                 {"name": c["name"], "reference_image": c["reference_image"],
-                 "seed": c["seed"]}
-                for c in db.list_characters(job["project_id"]) if c["locked"]
+                 "seed": c["seed"], "ref_slots": c.get("ref_slots", {})}
+                for c in db.resolve_storyboard_characters(job["project_id"])
+                if c["locked"]
             ]
         items.append({
             "job_id": job["id"],

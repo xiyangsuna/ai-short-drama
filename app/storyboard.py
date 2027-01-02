@@ -82,16 +82,53 @@ def cost_entries_for_shot(shot_db_id, duration_sec: float) -> list[dict]:
     ]
 
 
-def _character_desc(characters: list[dict]) -> str:
+def select_ref_slot(scale: str, character: dict) -> str | None:
+    """G7 按景别选参考图槽位（明确规则）：
+
+    - 特写/近景（面部信息为主）：expression（表情）→ portrait（定妆照）
+    - 全景（全身/站位为主）：three_view（三视图）→ portrait
+    - 中景及其他：portrait（定妆照）→ three_view
+    槽位缺失时回退到旧字段 reference_image（记为 portrait 槽位）；
+    全部缺失返回 None（不注入参考图）。
+    """
+    slots = dict(character.get("ref_slots") or {})
+    if character.get("reference_image") and not slots.get("portrait"):
+        slots["portrait"] = character["reference_image"]
+    if scale in ("特写", "近景"):
+        order = ("expression", "portrait", "three_view", "outfit")
+    elif scale == "全景":
+        order = ("three_view", "portrait", "expression", "outfit")
+    else:  # 中景及其他
+        order = ("portrait", "three_view", "expression", "outfit")
+    for slot in order:
+        if slots.get(slot):
+            return slot
+    return None
+
+
+def _character_desc(characters: list[dict], scale: str = "中景") -> str:
     parts = []
     for c in characters:
         desc = f"{c['name']}：{c.get('appearance', '')}，{c.get('costume', '')}"
         if c.get("seed") is not None:
             desc += f"，seed={c['seed']}"
-        if c.get("reference_image"):
-            desc += f"，参考图={c['reference_image']}"
+        slot = select_ref_slot(scale, c)
+        if slot:
+            slots = dict(c.get("ref_slots") or {})
+            ref = slots.get(slot) or c.get("reference_image", "")
+            desc += f"，参考图[{slot}]={ref}"
         parts.append(desc)
     return "；".join(parts)
+
+
+def asset_prompt_segment(kind: str, asset: dict) -> str:
+    """G8 已确认场景/道具注入 prompt 的固定格式（测试可断言）。
+
+    kind="scene" → 「[场景资产] {name}：{description}」
+    kind="prop"  → 「[道具资产] {name}：{description}」
+    """
+    label = "场景资产" if kind == "scene" else "道具资产"
+    return f"[{label}] {asset.get('name', '')}：{asset.get('description', '')}"
 
 
 def _dialogue_turns(scene: dict) -> list[str]:
@@ -121,7 +158,6 @@ def build_shots(episodes: list[dict], characters: list[dict]) -> list[dict]:
     未锁定角色不注入（避免未定稿设定污染分镜）。
     """
     locked = [c for c in characters if c.get("locked")]
-    char_desc = _character_desc(locked)
     shots: list[dict] = []
     n = 0
     for ep in episodes:
@@ -136,6 +172,13 @@ def build_shots(episodes: list[dict], characters: list[dict]) -> list[dict]:
                 camera = CAMERAS[(n - 1) % len(CAMERAS)]
                 scale = SCALES[(n - 1) % len(SCALES)]
                 duration = estimate_duration(turn)
+                # G7：按本镜景别为每个锁定角色选槽位，prompt 与 ref_slot(s) 同步记录
+                char_desc = _character_desc(locked, scale)
+                ref_slots_map = {}
+                for c in locked:
+                    slot = select_ref_slot(scale, c)
+                    if slot:
+                        ref_slots_map[c["name"]] = slot
                 prompt_parts = [scene.get("location", ""), scale, camera]
                 if char_desc:
                     prompt_parts.append(char_desc)
@@ -153,6 +196,11 @@ def build_shots(episodes: list[dict], characters: list[dict]) -> list[dict]:
                     "dialogue": turn,
                     "duration_sec": duration,
                     "prompt": "，".join(p for p in prompt_parts if p),
+                    "ref_slot": (next(iter(ref_slots_map.values()))
+                                 if ref_slots_map else None),
+                    "ref_slots": ref_slots_map,
+                    "scene_asset_id": None,
+                    "prop_ids": [],
                     "resolution": RESOLUTION,
                     "head_frame_ref": None,
                     "tail_frame_ref": None,

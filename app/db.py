@@ -50,9 +50,39 @@ CREATE TABLE IF NOT EXISTS characters (
     costume TEXT NOT NULL DEFAULT '',
     voice TEXT NOT NULL DEFAULT '',
     reference_image TEXT NOT NULL DEFAULT '',
+    ref_slots TEXT NOT NULL DEFAULT '{}',
+    is_library INTEGER NOT NULL DEFAULT 0,
     seed INTEGER,
     locked INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS character_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    character_id INTEGER NOT NULL REFERENCES characters(id),
+    locked_version INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(project_id, character_id)
+);
+CREATE TABLE IF NOT EXISTS scenes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    ref_image TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'candidate',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS props (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    ref_image TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'candidate',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -76,6 +106,10 @@ CREATE TABLE IF NOT EXISTS shots (
     dialogue TEXT NOT NULL DEFAULT '',
     duration_sec REAL NOT NULL DEFAULT 5,
     prompt TEXT NOT NULL DEFAULT '',
+    ref_slot TEXT,
+    ref_slots TEXT NOT NULL DEFAULT '{}',
+    scene_asset_id INTEGER,
+    prop_ids TEXT NOT NULL DEFAULT '[]',
     head_frame_ref TEXT,
     tail_frame_ref TEXT,
     video_ref TEXT,
@@ -224,12 +258,16 @@ def connect() -> Iterator[sqlite3.Connection]:
 
 # 旧库（v0.2 首版）缺的新列，init 时按需补齐（CREATE TABLE IF NOT EXISTS 不会改旧表）
 _MIGRATIONS = {
-    "shots": {"video_ref": "TEXT"},
+    "shots": {"video_ref": "TEXT", "ref_slot": "TEXT",
+              "ref_slots": "TEXT NOT NULL DEFAULT '{}'",
+              "scene_asset_id": "INTEGER", "prop_ids": "TEXT NOT NULL DEFAULT '[]'"},
     "jobs": {"result_file": "TEXT", "result_duration_sec": "REAL", "fail_reason": "TEXT",
              "batch_id": "TEXT", "take_no": "INTEGER NOT NULL DEFAULT 1",
              "unit_estimate": "REAL"},
     "cost_ledger": {"billing": "TEXT NOT NULL DEFAULT ''", "job_id": "INTEGER"},
     "projects": {"production_stage": "TEXT NOT NULL DEFAULT 'sample'"},
+    "characters": {"ref_slots": "TEXT NOT NULL DEFAULT '{}'",
+                   "is_library": "INTEGER NOT NULL DEFAULT 0"},
 }
 
 
@@ -323,10 +361,26 @@ def list_episodes(project_id: int) -> list[dict]:
 
 _CHAR_FIELDS = ("name", "appearance", "costume", "voice", "reference_image", "seed")
 
+# G7 多槽位参考图：槽位名固定集合（定妆照/三视图/表情/服装变体等可扩展）
+REF_SLOTS = ("portrait", "three_view", "expression", "outfit")
+
+
+def _clean_ref_slots(value) -> dict:
+    """ref_slots 入库前清洗：只留非空字符串槽位。"""
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): str(v) for k, v in value.items() if v not in (None, "")}
+
 
 def _char_out(row: sqlite3.Row) -> dict:
     d = dict(row)
     d["locked"] = bool(d["locked"])
+    raw_slots = d.get("ref_slots") or "{}"
+    try:
+        d["ref_slots"] = json.loads(raw_slots) if isinstance(raw_slots, str) else dict(raw_slots)
+    except (ValueError, TypeError):
+        d["ref_slots"] = {}
+    d["is_library"] = bool(d.get("is_library") or 0)
     return d
 
 
@@ -335,11 +389,14 @@ def create_character(data: dict) -> dict:
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO characters (project_id, name, appearance, costume, voice,"
-            " reference_image, seed, locked, version, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
+            " reference_image, ref_slots, is_library, seed, locked, version, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
             (data["project_id"], data["name"], data.get("appearance", ""),
              data.get("costume", ""), data.get("voice", ""),
-             data.get("reference_image", ""), data.get("seed"), now, now),
+             data.get("reference_image", ""),
+             json.dumps(_clean_ref_slots(data.get("ref_slots")), ensure_ascii=False),
+             1 if data.get("is_library") else 0,
+             data.get("seed"), now, now),
         )
         row = conn.execute("SELECT * FROM characters WHERE id = ?", (cur.lastrowid,)).fetchone()
         conn.execute(
@@ -378,12 +435,21 @@ def update_character(character_id: int, data: dict) -> Optional[dict]:
         for f in _CHAR_FIELDS:
             if f in data and data[f] is not None:
                 current[f] = data[f]
+        ref_slots_json = current.get("ref_slots") or "{}"
+        if "ref_slots" in data and data["ref_slots"] is not None:
+            ref_slots_json = json.dumps(
+                _clean_ref_slots(data["ref_slots"]), ensure_ascii=False)
+        is_library = current.get("is_library") or 0
+        if "is_library" in data and data["is_library"] is not None:
+            is_library = 1 if data["is_library"] else 0
         new_version = current["version"] + 1
         conn.execute(
             "UPDATE characters SET name=?, appearance=?, costume=?, voice=?,"
-            " reference_image=?, seed=?, version=?, updated_at=? WHERE id=?",
+            " reference_image=?, ref_slots=?, is_library=?, seed=?, version=?, updated_at=?"
+            " WHERE id=?",
             (current["name"], current["appearance"], current["costume"], current["voice"],
-             current["reference_image"], current["seed"], new_version, now, character_id),
+             current["reference_image"], ref_slots_json, is_library, current["seed"],
+             new_version, now, character_id),
         )
         updated = conn.execute("SELECT * FROM characters WHERE id = ?", (character_id,)).fetchone()
         conn.execute(
@@ -424,7 +490,114 @@ def list_character_versions(character_id: int) -> list[dict]:
     return out
 
 
+def get_character_snapshot(character_id: int, version: int) -> Optional[dict]:
+    """取角色某个历史版本的快照（character_versions 落库的 _char_out 字典）。"""
+    for v in list_character_versions(character_id):
+        if v["version"] == version:
+            return v["snapshot"]
+    return None
+
+
+# ---------- G7 跨项目角色库（is_library 标记 + character_refs 锁定版本引用） ----------
+# 方案说明：采用 is_library 标记而非 project_id 可空——characters.project_id 是
+# NOT NULL 外键，改可空需重建表；is_library=1 的角色仍有所属（来源）项目，
+# 同时可被其他项目经 character_refs 以「引用当时的 version」锁定引用。
+
+def list_library_characters() -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM characters WHERE is_library = 1 ORDER BY id").fetchall()
+    return [_char_out(r) for r in rows]
+
+
+def _ref_out(row) -> dict:
+    return dict(row)
+
+
+def create_character_ref(project_id: int, character_id: int) -> tuple[dict, bool]:
+    """把库角色以其当前 version 锁定引用进项目。重复引用返回已有记录（不报错）。
+
+    返回 (ref, created)：created=False 表示此前已引用，locked_version 不变。
+    """
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT * FROM character_refs WHERE project_id = ? AND character_id = ?",
+            (project_id, character_id)).fetchone()
+        if existing is not None:
+            return _ref_out(existing), False
+        char = conn.execute(
+            "SELECT * FROM characters WHERE id = ?", (character_id,)).fetchone()
+        if char is None:
+            raise ValueError("角色不存在")
+        cur = conn.execute(
+            "INSERT INTO character_refs (project_id, character_id, locked_version, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (project_id, character_id, char["version"], _now()))
+        return _ref_out(conn.execute(
+            "SELECT * FROM character_refs WHERE id = ?", (cur.lastrowid,)).fetchone()), True
+
+
+def list_character_refs(project_id: int) -> list[dict]:
+    """列出项目引用的库角色，每条附锁定版本的角色快照（character 字段）。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM character_refs WHERE project_id = ? ORDER BY id",
+            (project_id,)).fetchall()
+    out = []
+    for r in rows:
+        d = _ref_out(r)
+        d["character"] = get_character_snapshot(d["character_id"], d["locked_version"])
+        out.append(d)
+    return out
+
+
+def delete_character_ref(project_id: int, ref_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM character_refs WHERE id = ? AND project_id = ?",
+            (ref_id, project_id))
+        return cur.rowcount > 0
+
+
+def resolve_storyboard_characters(project_id: int) -> list[dict]:
+    """分镜注入用角色集：项目自有角色 + 被引用的库角色（用锁定版本快照）。
+
+    引用角色以快照数据为准（库角色之后改版不影响已引用项目），并强制
+    locked=True 参与注入——引用动作本身即「锁定该版本」的确认。
+    自有角色若同时被引用，按 character_id 去重，自有为准。
+    """
+    own = list_characters(project_id)
+    seen = {c["id"] for c in own}
+    resolved = list(own)
+    for ref in list_character_refs(project_id):
+        snap = ref.get("character")
+        if snap is None or ref["character_id"] in seen:
+            continue
+        snap = dict(snap)
+        snap["locked"] = True
+        snap["ref_locked_version"] = ref["locked_version"]
+        resolved.append(snap)
+        seen.add(ref["character_id"])
+    return resolved
+
+
 # ---------- shots ----------
+
+def _shot_out(row) -> dict:
+    d = dict(row)
+    d["violations"] = json.loads(d.get("violations") or "[]")
+    raw_slots = d.get("ref_slots") or "{}"
+    try:
+        d["ref_slots"] = json.loads(raw_slots) if isinstance(raw_slots, str) else dict(raw_slots)
+    except (ValueError, TypeError):
+        d["ref_slots"] = {}
+    raw_props = d.get("prop_ids") or "[]"
+    try:
+        d["prop_ids"] = json.loads(raw_props) if isinstance(raw_props, str) else list(raw_props)
+    except (ValueError, TypeError):
+        d["prop_ids"] = []
+    return d
+
 
 def save_shots(project_id: int, shots: list[dict]) -> list[dict]:
     now = _now()
@@ -433,19 +606,23 @@ def save_shots(project_id: int, shots: list[dict]) -> list[dict]:
         for s in shots:
             cur = conn.execute(
                 "INSERT INTO shots (project_id, episode, shot, scene, location, scale, camera,"
-                " action, dialogue, duration_sec, prompt, head_frame_ref, tail_frame_ref,"
+                " action, dialogue, duration_sec, prompt, ref_slot, ref_slots, scene_asset_id,"
+                " prop_ids, head_frame_ref, tail_frame_ref,"
                 " resolution, violations, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project_id, s.get("episode", 1), s["shot"], s.get("scene", 1),
                  s.get("location", ""), s.get("scale", "中景"), s.get("camera", "固定"),
                  s.get("action", ""), s.get("dialogue", ""), s.get("duration_sec", 5),
-                 s.get("prompt", ""), s.get("head_frame_ref"), s.get("tail_frame_ref"),
+                 s.get("prompt", ""), s.get("ref_slot"),
+                 json.dumps(s.get("ref_slots", {}), ensure_ascii=False),
+                 s.get("scene_asset_id"),
+                 json.dumps(s.get("prop_ids", []), ensure_ascii=False),
+                 s.get("head_frame_ref"), s.get("tail_frame_ref"),
                  s.get("resolution", "720x1280"),
                  json.dumps(s.get("violations", []), ensure_ascii=False), now),
             )
-            row = _row(conn.execute("SELECT * FROM shots WHERE id = ?", (cur.lastrowid,)).fetchone())
-            row["violations"] = json.loads(row["violations"])
-            saved.append(row)
+            saved.append(_shot_out(conn.execute(
+                "SELECT * FROM shots WHERE id = ?", (cur.lastrowid,)).fetchone()))
     return saved
 
 
@@ -454,22 +631,13 @@ def list_shots(project_id: int) -> list[dict]:
         rows = conn.execute(
             "SELECT * FROM shots WHERE project_id = ? ORDER BY shot", (project_id,)
         ).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["violations"] = json.loads(d["violations"])
-        out.append(d)
-    return out
+    return [_shot_out(r) for r in rows]
 
 
 def get_shot(shot_id: int) -> Optional[dict]:
     with connect() as conn:
         row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
-    if row is None:
-        return None
-    d = dict(row)
-    d["violations"] = json.loads(d["violations"])
-    return d
+    return _shot_out(row) if row is not None else None
 
 
 def update_shot(shot_id: int, data: dict, violations: list[str]) -> Optional[dict]:
@@ -477,21 +645,29 @@ def update_shot(shot_id: int, data: dict, violations: list[str]) -> Optional[dic
         row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
         if row is None:
             return None
-        current = dict(row)
-        for f in ("duration_sec", "camera", "dialogue", "prompt", "action", "scale"):
+        current = _shot_out(row)
+        for f in ("duration_sec", "camera", "dialogue", "prompt", "action", "scale",
+                  "ref_slot", "scene_asset_id"):
             if f in data and data[f] is not None:
                 current[f] = data[f]
+        if "ref_slots" in data and data["ref_slots"] is not None:
+            current["ref_slots"] = data["ref_slots"]
+        if "prop_ids" in data and data["prop_ids"] is not None:
+            current["prop_ids"] = data["prop_ids"]
         conn.execute(
             "UPDATE shots SET duration_sec=?, camera=?, dialogue=?, prompt=?, action=?,"
-            " scale=?, violations=? WHERE id=?",
+            " scale=?, ref_slot=?, ref_slots=?, scene_asset_id=?, prop_ids=?, violations=?"
+            " WHERE id=?",
             (current["duration_sec"], current["camera"], current["dialogue"],
              current["prompt"], current["action"], current["scale"],
+             current.get("ref_slot"),
+             json.dumps(current.get("ref_slots", {}), ensure_ascii=False),
+             current.get("scene_asset_id"),
+             json.dumps(current.get("prop_ids", []), ensure_ascii=False),
              json.dumps(violations, ensure_ascii=False), shot_id),
         )
         updated = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
-    d = dict(updated)
-    d["violations"] = json.loads(d["violations"])
-    return d
+    return _shot_out(updated)
 
 
 # ---------- jobs ----------
@@ -596,9 +772,7 @@ def set_shot_video_ref(shot_id: int, video_ref: str) -> Optional[dict]:
         row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
     if row is None:
         return None
-    d = dict(row)
-    d["violations"] = json.loads(d["violations"])
-    return d
+    return _shot_out(row)
 
 
 # ---------- cost ledger ----------
@@ -650,12 +824,7 @@ def list_shots_by_episode(project_id: int, episode: int) -> list[dict]:
         rows = conn.execute(
             "SELECT * FROM shots WHERE project_id = ? AND episode = ? ORDER BY shot",
             (project_id, episode)).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["violations"] = json.loads(d["violations"])
-        out.append(d)
-    return out
+    return [_shot_out(r) for r in rows]
 
 
 # ---------- takes（G5 多 take） ----------
@@ -929,6 +1098,122 @@ def list_localized_episodes(project_id: int) -> list[dict]:
             "SELECT * FROM localized_episodes WHERE project_id = ? ORDER BY id",
             (project_id,)).fetchall()
     return [_localized_out(r) for r in rows]
+# ---------- G8 场景/道具资产（scenes / props，与角色卡同级） ----------
+
+_ASSET_TABLES = ("scenes", "props")
+_ASSET_FIELDS = ("name", "description", "ref_image", "status")
+
+
+def _create_asset(table: str, data: dict) -> dict:
+    if table not in _ASSET_TABLES:
+        raise ValueError(f"未知资产表 {table}")
+    now = _now()
+    status = data.get("status") or "candidate"
+    if status not in ("candidate", "confirmed"):
+        raise ValueError("status 只能是 candidate 或 confirmed")
+    with connect() as conn:
+        cur = conn.execute(
+            f"INSERT INTO {table} (project_id, name, description, ref_image, status,"
+            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (data["project_id"], data["name"], data.get("description", ""),
+             data.get("ref_image", ""), status, now, now))
+        return _row(conn.execute(
+            f"SELECT * FROM {table} WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def _list_assets(table: str, project_id: Optional[int] = None) -> list[dict]:
+    with connect() as conn:
+        if project_id is None:
+            rows = conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT * FROM {table} WHERE project_id = ? ORDER BY id",
+                (project_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _get_asset(table: str, asset_id: int) -> Optional[dict]:
+    with connect() as conn:
+        return _row(conn.execute(
+            f"SELECT * FROM {table} WHERE id = ?", (asset_id,)).fetchone())
+
+
+def _update_asset(table: str, asset_id: int, data: dict) -> Optional[dict]:
+    with connect() as conn:
+        row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (asset_id,)).fetchone()
+        if row is None:
+            return None
+        current = dict(row)
+        for f in _ASSET_FIELDS:
+            if f in data and data[f] is not None:
+                current[f] = data[f]
+        if current["status"] not in ("candidate", "confirmed"):
+            raise ValueError("status 只能是 candidate 或 confirmed")
+        conn.execute(
+            f"UPDATE {table} SET name=?, description=?, ref_image=?, status=?,"
+            " updated_at=? WHERE id=?",
+            (current["name"], current["description"], current["ref_image"],
+             current["status"], _now(), asset_id))
+        return _row(conn.execute(
+            f"SELECT * FROM {table} WHERE id = ?", (asset_id,)).fetchone())
+
+
+def _delete_asset(table: str, asset_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute(f"DELETE FROM {table} WHERE id = ?", (asset_id,))
+        return cur.rowcount > 0
+
+
+def _confirm_asset(table: str, asset_id: int) -> Optional[dict]:
+    return _update_asset(table, asset_id, {"status": "confirmed"})
+
+
+def create_scene(data: dict) -> dict:
+    return _create_asset("scenes", data)
+
+
+def list_scenes(project_id: Optional[int] = None) -> list[dict]:
+    return _list_assets("scenes", project_id)
+
+
+def get_scene(scene_id: int) -> Optional[dict]:
+    return _get_asset("scenes", scene_id)
+
+
+def update_scene(scene_id: int, data: dict) -> Optional[dict]:
+    return _update_asset("scenes", scene_id, data)
+
+
+def delete_scene(scene_id: int) -> bool:
+    return _delete_asset("scenes", scene_id)
+
+
+def confirm_scene(scene_id: int) -> Optional[dict]:
+    return _confirm_asset("scenes", scene_id)
+
+
+def create_prop(data: dict) -> dict:
+    return _create_asset("props", data)
+
+
+def list_props(project_id: Optional[int] = None) -> list[dict]:
+    return _list_assets("props", project_id)
+
+
+def get_prop(prop_id: int) -> Optional[dict]:
+    return _get_asset("props", prop_id)
+
+
+def update_prop(prop_id: int, data: dict) -> Optional[dict]:
+    return _update_asset("props", prop_id, data)
+
+
+def delete_prop(prop_id: int) -> bool:
+    return _delete_asset("props", prop_id)
+
+
+def confirm_prop(prop_id: int) -> Optional[dict]:
+    return _confirm_asset("props", prop_id)
 
 
 def list_takes_for_project(project_id: int) -> list[dict]:

@@ -320,6 +320,30 @@ function LocalizedPanel({projectId}: {projectId: number}) {
   );
 }
 
+// G7 角色参考图槽位：定妆照/三视图/表情/服装变体
+const REF_SLOT_FIELDS: [string, string][] = [
+  ["portrait", "定妆照 portrait"], ["three_view", "三视图 three_view"],
+  ["expression", "表情 expression"], ["outfit", "服装变体 outfit"],
+];
+
+function CharSlotEditor({char, onSave}: {char: any; onSave: (c: any, slots: Record<string, string>) => void}) {
+  const [slots, setSlots] = useState<Record<string, string>>(() => ({...(char.ref_slots || {})}));
+  return (
+    <div style={{marginTop: 8}}>
+      <div style={{display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6}}>
+        {REF_SLOT_FIELDS.map(([k, label]) => (
+          <label key={k} style={{fontSize: 11, color: "var(--bx-muted)"}}>{label}
+            <input className="bx-input" style={{width: "100%", marginTop: 2}} value={slots[k] || ""}
+              onChange={e => setSlots({...slots, [k]: e.target.value})} />
+          </label>
+        ))}
+      </div>
+      <button className="bx-btn" style={{padding: "4px 10px", fontSize: 12, marginTop: 6}}
+        onClick={() => onSave(char, slots)}>保存参考图槽位{char.locked ? "（需先解锁）" : ""}</button>
+    </div>
+  );
+}
+
 function App() {
   const [health, setHealth] = useState<any>(null);
   const [projects, setProjects] = useState<any[]>([]);
@@ -329,6 +353,15 @@ function App() {
   const [script, setScript] = useState<any>(null);
   const [characters, setCharacters] = useState<any[]>([]);
   const [charForm, setCharForm] = useState({name: "", appearance: "", costume: "", voice: "", reference_image: "", seed: ""});
+  const [charSlots, setCharSlots] = useState<Record<string, string>>({portrait: "", three_view: "", expression: "", outfit: ""});
+  const [charIsLibrary, setCharIsLibrary] = useState(false);
+  const [libraryChars, setLibraryChars] = useState<any[]>([]);
+  const [charRefs, setCharRefs] = useState<any[]>([]);
+  const [scenes, setScenes] = useState<any[]>([]);
+  const [propsList, setPropsList] = useState<any[]>([]);
+  const [sceneForm, setSceneForm] = useState({name: "", description: "", ref_image: ""});
+  const [propForm, setPropForm] = useState({name: "", description: "", ref_image: ""});
+  const [assetMsg, setAssetMsg] = useState("");
   const [shots, setShots] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
   const [costs, setCosts] = useState<any>(null);
@@ -358,6 +391,14 @@ function App() {
     const distData = await api(`/api/distribution-stats?project_id=${pid}`).catch(() => null);
     setDistItems(distData ? distData.items : []);
     setDistSummary(distData ? distData.summary : null);
+    const libData = await api(`/api/characters/library`).catch(() => null);
+    setLibraryChars(libData ? libData.items : []);
+    const refsData = await api(`/api/projects/${pid}/character-refs`).catch(() => null);
+    setCharRefs(refsData ? refsData.items : []);
+    const sceneData = await api(`/api/scenes?project_id=${pid}`).catch(() => null);
+    setScenes(sceneData ? sceneData.items : []);
+    const propData = await api(`/api/props?project_id=${pid}`).catch(() => null);
+    setPropsList(propData ? propData.items : []);
   }, []);
 
   useEffect(() => {
@@ -400,15 +441,79 @@ function App() {
   async function addCharacter() {
     if (!projectId || !charForm.name) return;
     try {
+      const ref_slots = Object.fromEntries(Object.entries(charSlots).filter(([, v]) => v));
       await api("/api/characters", {
         method: "POST",
         body: JSON.stringify({
-          project_id: projectId, ...charForm,
+          project_id: projectId, ...charForm, ref_slots, is_library: charIsLibrary,
           seed: charForm.seed === "" ? null : Number(charForm.seed),
         }),
       });
       setCharForm({name: "", appearance: "", costume: "", voice: "", reference_image: "", seed: ""});
+      setCharSlots({portrait: "", three_view: "", expression: "", outfit: ""});
+      setCharIsLibrary(false);
       await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function saveCharSlots(c: any, slots: Record<string, string>) {
+    try {
+      const ref_slots = Object.fromEntries(Object.entries(slots).filter(([, v]) => v));
+      await api(`/api/characters/${c.id}`, {method: "PUT", body: JSON.stringify({ref_slots})});
+      if (projectId) await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function refLibraryChar(characterId: number) {
+    if (!projectId) return;
+    try {
+      const ref = await api(`/api/projects/${projectId}/character-refs`, {
+        method: "POST", body: JSON.stringify({character_id: characterId})});
+      setAssetMsg(ref.already_exists ? "该库角色已引用（锁定版本不变）" : `已引用库角色，锁定版本 v${ref.locked_version}`);
+      await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function unrefLibraryChar(refId: number) {
+    if (!projectId) return;
+    try {
+      await api(`/api/projects/${projectId}/character-refs/${refId}`, {method: "DELETE"});
+      await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function extractAssets() {
+    if (!projectId) return;
+    try {
+      const data = await api(`/api/projects/${projectId}/assets/extract`, {method: "POST"});
+      setAssetMsg(`规则提取完成（engine=${data.engine}，非 LLM）：新增场景 ${data.scenes.created} 个、道具 ${data.props.created} 个，均为待确认（candidate）`);
+      await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function addAsset(kind: "scenes" | "props") {
+    if (!projectId) return;
+    const form = kind === "scenes" ? sceneForm : propForm;
+    if (!form.name) return;
+    try {
+      await api(`/api/${kind}`, {method: "POST", body: JSON.stringify({project_id: projectId, ...form})});
+      if (kind === "scenes") setSceneForm({name: "", description: "", ref_image: ""});
+      else setPropForm({name: "", description: "", ref_image: ""});
+      await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function confirmAsset(kind: "scenes" | "props", id: number) {
+    try {
+      await api(`/api/${kind}/${id}/confirm`, {method: "POST"});
+      if (projectId) await loadProjectData(projectId);
+    } catch (e: any) { setError(e.message); }
+  }
+
+  async function deleteAsset(kind: "scenes" | "props", id: number) {
+    try {
+      await api(`/api/${kind}/${id}`, {method: "DELETE"});
+      if (projectId) await loadProjectData(projectId);
     } catch (e: any) { setError(e.message); }
   }
 
@@ -428,6 +533,8 @@ function App() {
         body: JSON.stringify({
           duration_sec: Number(s.duration_sec), camera: s.camera,
           dialogue: s.dialogue, prompt: s.prompt, action: s.action,
+          scene_asset_id: s.scene_asset_id ?? null,
+          prop_ids: s.prop_ids ?? [],
         }),
       });
       setShots(prev => prev.map(x => (x.id === s.id ? updated : x)));
@@ -619,7 +726,17 @@ function App() {
                 <input className="bx-input" style={{width: "100%", marginTop: 4}} value={charForm[f]} onChange={e => setCharForm({...charForm, [f]: e.target.value})} />
               </label>
             ))}
+            {REF_SLOT_FIELDS.map(([k, label]) => (
+              <label key={k} style={{fontSize: 12, color: "var(--bx-muted)"}}>参考图·{label}
+                <input className="bx-input" style={{width: "100%", marginTop: 4}} value={charSlots[k]}
+                  onChange={e => setCharSlots({...charSlots, [k]: e.target.value})} />
+              </label>
+            ))}
           </div>
+          <label style={{fontSize: 13, marginRight: 12}}>
+            <input type="checkbox" checked={charIsLibrary} onChange={e => setCharIsLibrary(e.target.checked)} />
+            {" "}标记为库角色（可被其他项目以锁定版本引用）
+          </label>
           <button className="bx-btn bx-btn-primary" onClick={addCharacter}>添加角色卡</button>
           {characters.length > 0 && (
             <div className="bx-asset-grid">
@@ -637,13 +754,122 @@ function App() {
                     <span className="bx-chip">v{c.version}</span>
                     {c.seed != null && <span className="bx-chip bx-chip-violet">seed {c.seed}</span>}
                     {c.reference_image && <span className="bx-chip">参考图已挂载</span>}
+                    {c.is_library && <span className="bx-chip bx-chip-violet">库角色</span>}
+                    {REF_SLOT_FIELDS.filter(([k]) => c.ref_slots && c.ref_slots[k]).map(([k, label]) => (
+                      <span key={k} className="bx-chip">{label.split(" ")[0]} ✓</span>
+                    ))}
                   </div>
                   <button className="bx-btn" style={{padding: "6px 14px", fontSize: 13}} onClick={() => toggleLock(c)}>{c.locked ? "已锁定（点击解锁）" : "未锁定（点击锁定）"}</button>
+                  <CharSlotEditor char={c} onSave={saveCharSlots} />
                 </article>
               ))}
             </div>
           )}
           {characters.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无角色卡。未锁定的角色卡不会注入分镜。</p>}
+        </section>
+      )}
+
+      {projectId && (
+        <section className="bx-card">
+          <span className="bx-card-kicker">Character Library · G7</span>
+          <h2>角色库（跨项目引用，锁定版本）</h2>
+          <p style={{color: "var(--bx-muted)", fontSize: 13}}>引用后，库角色以引用当时的版本锁定注入本项目分镜；库角色后续改版不影响已引用项目。</p>
+          {assetMsg && <p style={{fontSize: 13}}>{assetMsg}</p>}
+          {libraryChars.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无库角色。在上方角色卡表单勾选「标记为库角色」添加。</p>}
+          {libraryChars.length > 0 && (
+            <div className="bx-asset-grid">
+              {libraryChars.map(c => (
+                <article key={c.id} className="bx-asset-card">
+                  <div className="bx-asset-name">{c.name}<span className="bx-badge bx-badge-outline">v{c.version}</span></div>
+                  <p className="bx-asset-meta">{c.appearance} · {c.costume}（来源项目 #{c.project_id}）</p>
+                  <button className="bx-btn" style={{padding: "6px 14px", fontSize: 13}}
+                    disabled={c.project_id === projectId}
+                    onClick={() => refLibraryChar(c.id)}>
+                    {c.project_id === projectId ? "本项目角色" : "引用到当前项目"}
+                  </button>
+                </article>
+              ))}
+            </div>
+          )}
+          <h3 style={{marginTop: 16}}>已引用到本项目</h3>
+          {charRefs.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无引用。</p>}
+          {charRefs.length > 0 && (
+            <table className="bx-table">
+              <thead><tr><th>角色</th><th>锁定版本</th><th>外观（锁定版）</th><th>操作</th></tr></thead>
+              <tbody>
+                {charRefs.map(r => (
+                  <tr key={r.id}>
+                    <td>{r.character ? r.character.name : `#${r.character_id}`}</td>
+                    <td>v{r.locked_version}</td>
+                    <td>{r.character ? r.character.appearance : "-"}</td>
+                    <td><button className="bx-btn" style={{padding: "4px 10px", fontSize: 12}} onClick={() => unrefLibraryChar(r.id)}>解除引用</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
+
+      {projectId && (
+        <section className="bx-card">
+          <span className="bx-card-kicker">Asset Library · G8</span>
+          <h2>资产库（场景 / 道具）</h2>
+          <p style={{color: "var(--bx-muted)", fontSize: 13}}>从剧本规则提取（engine=rule，非 LLM）的资产为待确认（candidate）；人工确认后，在分镜里引用才会把描述注入提示词。</p>
+          <div style={{display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center"}}>
+            <button className="bx-btn bx-btn-primary" onClick={extractAssets}>从剧本提取场景/道具（规则）</button>
+            {assetMsg && <span style={{fontSize: 13}}>{assetMsg}</span>}
+          </div>
+          <div style={{display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginTop: 14}}>
+            <div>
+              <h3>场景资产</h3>
+              <div style={{display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, margin: "8px 0"}}>
+                {(["name", "description", "ref_image"] as const).map(f => (
+                  <label key={f} style={{fontSize: 12, color: "var(--bx-muted)"}}>{f}
+                    <input className="bx-input" style={{width: "100%", marginTop: 4}} value={sceneForm[f]}
+                      onChange={e => setSceneForm({...sceneForm, [f]: e.target.value})} />
+                  </label>
+                ))}
+              </div>
+              <button className="bx-btn" onClick={() => addAsset("scenes")}>手动添加场景</button>
+              {scenes.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无场景资产。</p>}
+              {scenes.map(s => (
+                <div key={s.id} style={{display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8}}>
+                  <b>{s.name}</b>
+                  {s.status === "confirmed"
+                    ? <span className="bx-badge bx-badge-green">已确认</span>
+                    : <span className="bx-badge bx-badge-gray">待确认</span>}
+                  <span style={{fontSize: 12, color: "var(--bx-muted)"}}>{s.description}</span>
+                  {s.status !== "confirmed" && <button className="bx-btn" style={{padding: "4px 10px", fontSize: 12}} onClick={() => confirmAsset("scenes", s.id)}>确认</button>}
+                  <button className="bx-btn" style={{padding: "4px 10px", fontSize: 12}} onClick={() => deleteAsset("scenes", s.id)}>删除</button>
+                </div>
+              ))}
+            </div>
+            <div>
+              <h3>道具资产</h3>
+              <div style={{display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, margin: "8px 0"}}>
+                {(["name", "description", "ref_image"] as const).map(f => (
+                  <label key={f} style={{fontSize: 12, color: "var(--bx-muted)"}}>{f}
+                    <input className="bx-input" style={{width: "100%", marginTop: 4}} value={propForm[f]}
+                      onChange={e => setPropForm({...propForm, [f]: e.target.value})} />
+                  </label>
+                ))}
+              </div>
+              <button className="bx-btn" onClick={() => addAsset("props")}>手动添加道具</button>
+              {propsList.length === 0 && <p style={{color: "var(--bx-muted)"}}>暂无道具资产。</p>}
+              {propsList.map(p => (
+                <div key={p.id} style={{display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8}}>
+                  <b>{p.name}</b>
+                  {p.status === "confirmed"
+                    ? <span className="bx-badge bx-badge-green">已确认</span>
+                    : <span className="bx-badge bx-badge-gray">待确认</span>}
+                  <span style={{fontSize: 12, color: "var(--bx-muted)"}}>{p.description}</span>
+                  {p.status !== "confirmed" && <button className="bx-btn" style={{padding: "4px 10px", fontSize: 12}} onClick={() => confirmAsset("props", p.id)}>确认</button>}
+                  <button className="bx-btn" style={{padding: "4px 10px", fontSize: 12}} onClick={() => deleteAsset("props", p.id)}>删除</button>
+                </div>
+              ))}
+            </div>
+          </div>
         </section>
       )}
 
@@ -700,7 +926,21 @@ function App() {
                       <input className="bx-input" value={s.dialogue}
                         onChange={e => setShots(prev => prev.map(x => x === s ? {...x, dialogue: e.target.value} : x))} />
                     </label>
+                    <label>场景资产（已确认才注入）
+                      <select className="bx-select" value={s.scene_asset_id ?? ""}
+                        onChange={e => setShots(prev => prev.map(x => x === s ? {...x, scene_asset_id: e.target.value === "" ? null : Number(e.target.value)} : x))}>
+                        <option value="">不引用</option>
+                        {scenes.map((a: any) => <option key={a.id} value={a.id}>{a.name}（{a.status === "confirmed" ? "已确认" : "待确认"}）</option>)}
+                      </select>
+                    </label>
+                    <label>道具资产（已确认才注入，可多选）
+                      <select className="bx-select" multiple value={(s.prop_ids || []).map(String)}
+                        onChange={e => setShots(prev => prev.map(x => x === s ? {...x, prop_ids: Array.from(e.target.selectedOptions).map(o => Number(o.value))} : x))}>
+                        {propsList.map((a: any) => <option key={a.id} value={a.id}>{a.name}（{a.status === "confirmed" ? "已确认" : "待确认"}）</option>)}
+                      </select>
+                    </label>
                   </div>
+                  {s.ref_slot && <p style={{fontSize: 12, color: "var(--bx-muted)", margin: "6px 0 0"}}>参考图槽位（按景别）：{s.ref_slot}{s.ref_slots && <> · {JSON.stringify(s.ref_slots)}</>}</p>}
                   {s.prompt && <p style={{fontSize: 12, color: "var(--bx-muted)", margin: "10px 0 0"}}>提示词：{s.prompt}</p>}
                   {v.length > 0 && <div className="bx-violation">{v.join("；")}</div>}
                   <div className="bx-shot-actions">
