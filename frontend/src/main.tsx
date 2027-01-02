@@ -18,7 +18,20 @@ async function api(path: string, init?: RequestInit) {
   });
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({}));
-    throw new Error(body.detail || `${resp.status}`);
+    // 后端 detail 可能是字符串、{message, missing[]} 结构或 422 数组：
+    // 一律转成友好文案，绝不把对象原样渲染成 [object Object]（E2E 实测修复）
+    const d: any = (body as any)?.detail;
+    let msg: string;
+    if (typeof d === "string" && d) msg = d;
+    else if (d && typeof d === "object" && !Array.isArray(d)) {
+      msg = String(d.message || "请求未成功");
+      if (Array.isArray(d.missing) && d.missing.length) {
+        msg += `（缺 ${d.missing.length} 项：${d.missing.map((m: any) => m.reason || m.shot || "").filter(Boolean).slice(0, 3).join("；")}）`;
+      }
+    } else if (Array.isArray(d) && d.length) {
+      msg = String(d[0]?.msg || "提交内容有误，请检查后重试");
+    } else msg = `请求未成功（${resp.status}），请稍后重试`;
+    throw new Error(msg);
   }
   return resp.json();
 }

@@ -328,6 +328,9 @@ def save_episodes(project_id: int, episodes: list[dict], engine: str) -> list[di
     now = _now()
     saved = []
     with connect() as conn:
+        # 重新生成即替换：先清掉该项目旧剧集，避免重复生成叠加出两套剧集
+        # （E2E 实测发现：重复点「生成剧本+分镜」会让剧集/分镜/账本全部翻倍）
+        conn.execute("DELETE FROM episodes WHERE project_id = ?", (project_id,))
         for ep in episodes:
             cur = conn.execute(
                 "INSERT INTO episodes (project_id, episode, hook, conflict, twist, ending_hook,"
@@ -603,6 +606,14 @@ def save_shots(project_id: int, shots: list[dict]) -> list[dict]:
     now = _now()
     saved = []
     with connect() as conn:
+        # 重新拆镜即替换：清掉旧分镜及其 take/账本行，避免重复生成叠加
+        old_ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM shots WHERE project_id = ?", (project_id,)).fetchall()]
+        if old_ids:
+            marks = ",".join("?" * len(old_ids))
+            conn.execute(f"DELETE FROM shot_takes WHERE shot_id IN ({marks})", old_ids)
+            conn.execute(f"DELETE FROM cost_ledger WHERE shot_id IN ({marks})", old_ids)
+            conn.execute("DELETE FROM shots WHERE project_id = ?", (project_id,))
         for s in shots:
             cur = conn.execute(
                 "INSERT INTO shots (project_id, episode, shot, scene, location, scale, camera,"
